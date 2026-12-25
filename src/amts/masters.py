@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from amts.api import IST, AmtsClient, ApiError, Envelope
+from amts.api import IST, AmtsClient, ApiError, Envelope, parse_route_shape
 
 # name -> how to download it. Every one of them keeps its list under "data".
 MASTER_CALLS: dict[str, Callable[[AmtsClient], Envelope]] = {
@@ -293,3 +293,40 @@ def age_text(seconds: float | None) -> str:
     if seconds < 172800:
         return f"{seconds / 3600:.1f}h ago"
     return f"{int(seconds // 86400)}d ago"
+
+
+class Shapes:
+    """Route shapes (paths). They almost never change, so each is kept in data/shapes/<route id>.json
+    and downloaded again only after 30 days. If a download fails, the old copy is used."""
+
+    MAX_AGE_S = 30 * 86400
+
+    def __init__(self, root: Path | None = None) -> None:
+        self.root = (root or default_data_dir()) / "shapes"
+
+    def get(self, client: AmtsClient, route_id: int) -> list[tuple[float, float]]:
+        path = self.root / f"{route_id}.json"
+        cached = _read_json(path)
+        points = cached.get("points") if isinstance(cached, dict) else None
+        usable = isinstance(points, list) and len(points) >= 2
+        if usable:
+            try:
+                age = (datetime.now(IST) - datetime.fromisoformat(cached["fetched_at"])).total_seconds()
+            except (KeyError, ValueError, TypeError):
+                age = float("inf")
+            if age <= self.MAX_AGE_S:
+                return [(float(a), float(b)) for a, b in points]
+        try:
+            fresh = parse_route_shape(client.route_shape(route_id).require_ok())
+            if len(fresh) < 2:
+                raise ApiError("the server sent an empty shape")
+        except ApiError:
+            if usable:
+                return [(float(a), float(b)) for a, b in points]
+            raise
+        _write_json(
+            path,
+            {"route_id": route_id, "fetched_at": datetime.now(IST).isoformat(timespec="seconds"),
+             "points": [[round(a, 6), round(b, 6)] for a, b in fresh]},
+        )  # fmt: skip
+        return fresh

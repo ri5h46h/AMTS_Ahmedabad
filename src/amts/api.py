@@ -423,12 +423,23 @@ class BusPing:
 
 
 @dataclass(slots=True)
+class RouteStop:
+    """A stop of one direction, in route order, with its own coordinates (route-stop ID system)."""
+
+    name: str
+    lat: float
+    lon: float
+    km: float | None  # distance from the first stop along the route, as AMC states it
+
+
+@dataclass(slots=True)
 class Direction:
     route_id: int | None
     frm: str
     to: str
     stop_count: int
     buses: list[BusPing] = field(default_factory=list)
+    stops: list[RouteStop] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -463,6 +474,13 @@ def parse_route_live(env: Envelope) -> RouteLive:
                     trip_start=_s(row.get("sch_tripstarttime")),
                 )
             )
+        route_stops = []
+        for st in stops:
+            if not isinstance(st, dict):
+                continue
+            lat, lon = _f(st.get("centerlat")), _f(st.get("centerlong"))
+            if lat is not None and lon is not None:
+                route_stops.append(RouteStop(_s(st.get("stationname")), lat, lon, _f(st.get("distance_on_station"))))
         directions.append(
             Direction(
                 route_id=first.get("routeid") if isinstance(first.get("routeid"), int) else None,
@@ -470,6 +488,7 @@ def parse_route_live(env: Envelope) -> RouteLive:
                 to=_s(first.get("to")),
                 stop_count=len(stops),
                 buses=buses,
+                stops=route_stops,
             )
         )
     return RouteLive(route_no=route_no, directions=directions)
@@ -499,6 +518,7 @@ class BusTrip:
     next_stop: str
     stops: list[StopRow]
     has_trip: bool  # False when the bus has no active trip ("No data found")
+    heading: float | None = None  # degrees from north, from the GPS
 
 
 _STOP_STATUS = {0: "arrived", 1: "upcoming", 2: "Skipped"}
@@ -532,6 +552,7 @@ def parse_bus_trip(env: Envelope) -> BusTrip:
         next_stop=_s(live.get("nextstop")),
         stops=stops,
         has_trip=bool(details),
+        heading=_f(live.get("heading")),
     )
 
 
@@ -579,3 +600,14 @@ def parse_board(env: Envelope) -> Board:
         )
     rows.sort(key=lambda b: (b.minutes is None, b.minutes if b.minutes is not None else 0, b.route_no))
     return Board(stop_name=stop_name, rows=rows)
+
+
+def parse_route_shape(env: Envelope) -> list[tuple[float, float]]:
+    """Path points as (lat, lon). The API sends the numbers as text."""
+    points = []
+    for row in env.rows("Data"):
+        try:
+            points.append((float(row["routelat"]), float(row["routelong"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return points

@@ -1,3 +1,26 @@
+# runtime data: saved lists, route shapes, bus registry, logs
 data/
+
+# macOS
 .DS_Store
+
+# Python
 __pycache__/
+*.py[oc]
+*.egg-info/
+build/
+dist/
+wheels/
+
+# virtual environment
+.venv/
+
+# tool caches
+.pytest_cache/
+.ruff_cache/
+
+# raw browser captures can hold cookies and tokens
+*.har
+
+# local settings
+.env
