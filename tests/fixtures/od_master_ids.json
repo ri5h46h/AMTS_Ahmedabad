@@ -1,0 +1,35 @@
+{
+ "data": [
+  {
+   "strRouteId": "4508",
+   "strFromStationId": "2859",
+   "strToStationId": "5085",
+   "strFromStation": "Gandhinagar University",
+   "strToStation": "Lal Darwaja",
+   "strRouteType": null,
+   "strRouteNo": "71/1sh-D",
+   "strRouteName": "Gandhinagar University - Lal Darwaja",
+   "intTripId": 10874024,
+   "strScheduelTime": "02:15 PM",
+   "strFromScheduelTime": "02:31 PM"
+  },
+  {
+   "strRouteId": "4508",
+   "strFromStationId": "2859",
+   "strToStationId": "5085",
+   "strFromStation": "Gandhinagar University",
+   "strToStation": "Lal Darwaja",
+   "strRouteType": null,
+   "strRouteNo": "71/1sh-D",
+   "strRouteName": "Gandhinagar University - Lal Darwaja",
+   "intTripId": 10874034,
+   "strScheduelTime": "02:30 PM",
+   "strFromScheduelTime": "02:44 PM"
+  }
+ ],
+ "message": "Success",
+ "issuccess": true,
+ "exception": null,
+ "rowcount": 38,
+ "responsecode": 0
+}

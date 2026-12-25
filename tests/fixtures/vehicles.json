@@ -1,0 +1,21 @@
+{
+ "data": [
+  {
+   "vehicleid": 2091,
+   "vehicleregno": "AEEV165"
+  },
+  {
+   "vehicleid": 2090,
+   "vehicleregno": "AEEV164"
+  },
+  {
+   "vehicleid": 2089,
+   "vehicleregno": "AEEV163"
+  }
+ ],
+ "message": "Success",
+ "issuccess": true,
+ "exception": null,
+ "rowcount": 1092,
+ "responsecode": 0
+}

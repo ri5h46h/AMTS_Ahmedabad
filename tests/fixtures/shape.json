@@ -1,0 +1,35 @@
+{
+ "Data": [
+  {
+   "routeid": 4508,
+   "routepathmapid": 9189268,
+   "routelat": "23.167865532447426",
+   "routelong": "72.4477733534049",
+   "polygoncolor": "rgb(91, 54, 27)"
+  },
+  {
+   "routeid": 4508,
+   "routepathmapid": 9189269,
+   "routelat": "23.16803685074794",
+   "routelong": "72.44788388134072",
+   "polygoncolor": "rgb(91, 54, 27)"
+  },
+  {
+   "routeid": 4508,
+   "routepathmapid": 9189270,
+   "routelat": "23.1680418800785",
+   "routelong": "72.44788717988227",
+   "polygoncolor": "rgb(91, 54, 27)"
+  },
+  {
+   "routeid": 4508,
+   "routepathmapid": 9189271,
+   "routelat": "23.168188568763515",
+   "routelong": "72.44798497233896",
+   "polygoncolor": "rgb(91, 54, 27)"
+  }
+ ],
+ "Message": null,
+ "IsSuccess": true,
+ "RowCount": 3454
+}

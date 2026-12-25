@@ -1,0 +1,57 @@
+{
+ "data": [
+  {
+   "stationid": 561,
+   "intparentstationid": 561,
+   "stationCode": "1608",
+   "displaysationname": "Karnavati Club",
+   "sationname": "Karnavati Club",
+   "sationname1": "કર્ણાવતી ક્લબ",
+   "sationname2": "कर्णावती क्लब",
+   "lattitude": 23.02083,
+   "longitude": 72.50515,
+   "transportType": 2,
+   "distance": 8221.12078114025,
+   "strUniqueCode": "1608",
+   "zoneCode": "N/A",
+   "bBookingAvailable": false
+  },
+  {
+   "stationid": 562,
+   "intparentstationid": 562,
+   "stationCode": "1531",
+   "displaysationname": "108 Ambulance Seva Office",
+   "sationname": "108 Ambulance Seva Office",
+   "sationname1": "૧૦૮ એમ્બ્યુલન્સ સેવા ઓફિસ",
+   "sationname2": "१०८ एम्ब्युलन्स सेवा ऑफिस",
+   "lattitude": 23.06899,
+   "longitude": 72.68305,
+   "transportType": 2,
+   "distance": 8239.83959584385,
+   "strUniqueCode": "1531",
+   "zoneCode": "N/A",
+   "bBookingAvailable": false
+  },
+  {
+   "stationid": 563,
+   "intparentstationid": 563,
+   "stationCode": "5394",
+   "displaysationname": "Aamba Talav",
+   "sationname": "Aamba Talav",
+   "sationname1": "આંબા તલાવ",
+   "sationname2": "आंबा तलाव",
+   "lattitude": 23.04115,
+   "longitude": 72.66156,
+   "transportType": 2,
+   "distance": 8237.2817847537,
+   "strUniqueCode": "5394",
+   "zoneCode": "N/A",
+   "bBookingAvailable": false
+  }
+ ],
+ "message": "Success",
+ "issuccess": true,
+ "exception": null,
+ "rowcount": 3063,
+ "responsecode": 200
+}

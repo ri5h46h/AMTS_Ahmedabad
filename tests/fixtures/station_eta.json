@@ -1,0 +1,7 @@
+{
+ "data": "[{\"vehicle_no\": \"MDR-60\", \"etd\": \"N/A\", \"routeno\": \"33\", \"platformname\": null, \"stopname\": \"Lal Darwaja\", \"servicetype\": \"Non AC\", \"origin\": \"Vasna\", \"destination\": \"Lal Darwaja\", \"estimate\": \"Arriving\", \"status\": \"OnTime\", \"towards\": null, \"transportmodeid\": 2}, {\"vehicle_no\": \"SMAC-66\", \"etd\": \"N/A\", \"routeno\": \"52/2\", \"platformname\": null, \"stopname\": \"Lal Darwaja\", \"servicetype\": \"AC\", \"origin\": \"Maninagar\", \"destination\": \"Sattadhar Society\", \"estimate\": \"Arriving\", \"status\": \"OnTime\", \"towards\": null, \"transportmodeid\": 2}, {\"vehicle_no\": \"ACM-28\", \"etd\": \"N/A\", \"routeno\": \"56\", \"platformname\": null, \"stopname\": \"Lal Darwaja\", \"servicetype\": \"Non AC\", \"origin\": \"Antariksh Colony (Joitaramno Kuvo)\", \"destination\": \"Sitarambapa Chok (Gopal Chok)\", \"estimate\": \"Arriving\", \"status\": \"OnTime\", \"towards\": null, \"transportmodeid\": 2}]",
+ "message": "Successs",
+ "isSuccess": true,
+ "exception": null,
+ "rowCount": 67
+}

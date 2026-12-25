@@ -1,0 +1,69 @@
+{
+ "data": [
+  {
+   "scheduletypeid": 1,
+   "scheduletypename": "Regular"
+  },
+  {
+   "scheduletypeid": 2,
+   "scheduletypename": "Weekend"
+  },
+  {
+   "scheduletypeid": 3,
+   "scheduletypename": "Special"
+  },
+  {
+   "scheduletypeid": 4,
+   "scheduletypename": "Holiday"
+  },
+  {
+   "scheduletypeid": 5,
+   "scheduletypename": "No Service"
+  },
+  {
+   "scheduletypeid": 12,
+   "scheduletypename": "OCT_2026_V1"
+  },
+  {
+   "scheduletypeid": 13,
+   "scheduletypename": "OCT_2026_V2"
+  },
+  {
+   "scheduletypeid": 14,
+   "scheduletypename": "Nov_2026_V1"
+  },
+  {
+   "scheduletypeid": 15,
+   "scheduletypename": "Nov_2026_V2"
+  },
+  {
+   "scheduletypeid": 16,
+   "scheduletypename": "Nov_2026_V3"
+  },
+  {
+   "scheduletypeid": 17,
+   "scheduletypename": "Dec_8_12"
+  },
+  {
+   "scheduletypeid": 18,
+   "scheduletypename": "Dec_1_12"
+  },
+  {
+   "scheduletypeid": 19,
+   "scheduletypename": "DEC_2026_V1"
+  },
+  {
+   "scheduletypeid": 20,
+   "scheduletypename": "CRICKET_PLAN_1PM"
+  },
+  {
+   "scheduletypeid": 21,
+   "scheduletypename": "Kankariya_Plan"
+  }
+ ],
+ "Message": "Success",
+ "Issuccess": true,
+ "exception": null,
+ "RowCount": 15,
+ "responsecode": 200
+}

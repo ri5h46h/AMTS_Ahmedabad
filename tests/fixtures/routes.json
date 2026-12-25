@@ -1,0 +1,39 @@
+{
+ "data": [
+  {
+   "strRouteId": "1790",
+   "strFromStationId": "4930",
+   "strToStationId": "5721",
+   "strFromStation": "P.D.P.U. Cross Road",
+   "strToStation": "Asarva Railway Station",
+   "strRouteType": null,
+   "strRouteNo": "101sh-D",
+   "strRouteName": "P.D.P.U. Cross Road - Asarva Railway Station"
+  },
+  {
+   "strRouteId": "1791",
+   "strFromStationId": "5722",
+   "strToStationId": "4929",
+   "strFromStation": "Asarva Railway Station",
+   "strToStation": "P.D.P.U. Cross Road",
+   "strRouteType": null,
+   "strRouteNo": "101sh-U",
+   "strRouteName": "Asarva Railway Station - P.D.P.U. Cross Road"
+  },
+  {
+   "strRouteId": "1798",
+   "strFromStationId": "6415",
+   "strToStationId": "3173",
+   "strFromStation": "Bhakti Circle",
+   "strToStation": "Gujarat University",
+   "strRouteType": null,
+   "strRouteNo": "103-D",
+   "strRouteName": "Bhakti Circle - Gujarat University"
+  }
+ ],
+ "message": "Success",
+ "issuccess": true,
+ "exception": null,
+ "rowcount": 825,
+ "responsecode": 0
+}
