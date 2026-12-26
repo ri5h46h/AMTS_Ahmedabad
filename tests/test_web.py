@@ -416,7 +416,7 @@ def test_api_check_runs_in_the_background_and_reports(web, server):
     assert done["results"] and done["note"]
 
 
-def test_every_file_the_pages_load_is_served(web):
+def test_every_file_the_pages_load_from_this_server_is_served(web):
     import re
 
     for url in ("/", "/collector"):
@@ -426,8 +426,8 @@ def test_every_file_the_pages_load_is_served(web):
         for a in assets:
             got = web.get(a)
             assert got.status_code == 200 and len(got.content) > 50, a
-    assert "/static/vendor/leaflet/leaflet.js" in web.get("/").text
-    assert web.get("/static/vendor/leaflet/images/layers.png").status_code == 200
+    # like the Delhi dashboard, the map library comes from the unpkg CDN (it needs internet, as the map tiles do)
+    assert "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" in web.get("/").text
 
 
 def test_the_pages_start_with_the_collector_off_and_name_the_amts_red(web):
