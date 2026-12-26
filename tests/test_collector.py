@@ -447,3 +447,11 @@ def test_the_client_counts_requests_and_bytes(world):
     c.step()
     assert world.client.requests_sent == 1 and world.client.last_bytes > 1000
     assert world.client.bytes_received == world.client.last_bytes
+
+
+def test_active_interval_is_adjustable_and_has_a_floor(world):
+    c = world.make(groups("71/1sh"), active_s=60)
+    c.step()
+    assert c.routes["71/1sh"].interval == 60 and c.routes["71/1sh"].next_due == pytest.approx(T0 + 60, abs=1)
+    assert c.view().active_s == 60
+    assert world.make(groups("a"), active_s=1).active_s == col.MIN_ACTIVE_S

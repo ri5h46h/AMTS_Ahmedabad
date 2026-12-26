@@ -42,6 +42,7 @@ from amts.geo import distance_m
 DEFAULT_GAP_S = 4.0  # pause after each request, before the next one starts
 MIN_GAP_S, MAX_GAP_S = 2.0, 120.0
 ACTIVE_S = 180.0  # visit a route that has buses this often (if the queue can keep up)
+MIN_ACTIVE_S = 10.0
 QUIET_START_S, QUIET_MAX_S = 300.0, 1200.0  # a route with no buses: 5, 10, 20 min
 FAIL_START_S, FAIL_MAX_S = 60.0, 900.0  # one route failing: 1, 2, 4 ... 15 min
 BREAKER_AFTER = 5  # failures in a row, over all routes
@@ -169,6 +170,7 @@ class Stats:
     current: str
     current_since: float
     gap_s: float
+    active_s: float
     routes: list[RouteState]
     totals: Totals
     bytes_in: int
@@ -308,6 +310,7 @@ class Collector:
         *,
         fleet: Fleet | None = None,
         gap_s: float = DEFAULT_GAP_S,
+        active_s: float = ACTIVE_S,
         clock: Callable[[], float] = time.time,
         on_event: Callable[[str], None] | None = None,
     ) -> None:
@@ -318,6 +321,7 @@ class Collector:
         self.on_event = on_event
         self.files = DayFiles(root)
         self.gap_s = min(max(gap_s, MIN_GAP_S), MAX_GAP_S)
+        self.active_s = max(active_s, MIN_ACTIVE_S)  # how often a route that has buses is asked again
         self.lock = threading.RLock()
         self.started = clock()
         self.routes: dict[str, RouteState] = {
@@ -340,7 +344,9 @@ class Collector:
         self.bytes_in = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self.event(f"started with {len(groups)} routes, gap {self.gap_s:g} s, data in {root}")
+        self.event(
+            f"started with {len(groups)} routes, gap {self.gap_s:g} s, routes with buses every {self.active_s:g} s, data in {root}"
+        )
         if self.last_saved:
             self.event(f"continuing today's file: {len(self.last_saved)} buses known, {self.rows_today_base} rows")
 
@@ -467,7 +473,7 @@ class Collector:
         counts["saved"] = len(rows)
 
         if buses:
-            st.quiet_s, st.interval = 0.0, ACTIVE_S
+            st.quiet_s, st.interval = 0.0, self.active_s
         else:
             st.quiet_s = QUIET_START_S if not st.quiet_s else min(st.quiet_s * 2, QUIET_MAX_S)
             st.interval = st.quiet_s
@@ -617,6 +623,7 @@ class Collector:
                 current=self.current,
                 current_since=self.current_since,
                 gap_s=self.gap_s,
+                active_s=self.active_s,
                 routes=routes,
                 totals=Totals(**{f: getattr(self.totals, f) for f in Totals.__slots__}),
                 bytes_in=self.bytes_in,
@@ -647,6 +654,6 @@ def gps_age(b: LiveBus, now: float) -> float | None:
 
 
 __all__ = [
-    "ACTIVE_S", "Collector", "RouteGroup", "RouteState", "Stats", "build_groups", "gps_age", "order_groups",
+    "ACTIVE_S", "MIN_ACTIVE_S", "Collector", "RouteGroup", "RouteState", "Stats", "build_groups", "gps_age", "order_groups",
     "running_buses",
 ]  # fmt: skip

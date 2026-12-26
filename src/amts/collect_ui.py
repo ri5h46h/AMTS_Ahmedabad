@@ -19,6 +19,7 @@ from typing import Any
 
 from amts.api import IST, AmtsClient
 from amts.collector import (
+    ACTIVE_S,
     FRESH_S,
     STALE_S,
     Collector,
@@ -173,7 +174,10 @@ class CollectUI:
         scr.put(
             0,
             0,
-            fit(f" AMTS collector | up {clock_text(now - st.started)} | gap {st.gap_s:g} s | {st.files}", w),
+            fit(
+                f" AMTS collector | up {clock_text(now - st.started)} | gap {st.gap_s:g} s | routes with buses every {dur(st.active_s)} | {st.files}",
+                w,
+            ),
             "hdr",
         )
         scr.put(1, 0, fit(f"State     {state}", w), style)
@@ -283,8 +287,12 @@ def run_collect(client: AmtsClient, masters: Masters, args: Any) -> int:
     fleet = Fleet(root / "fleet.db")
     groups = order_groups(build_groups(rows), fleet, time.time())
     if args.only:
-        wanted = {w.strip().lower() for w in args.only.split(",") if w.strip()}
-        groups = [g for g in groups if g.base.lower() in wanted]
+        wanted = [w.strip() for w in args.only.split(",") if w.strip()]
+        known = {g.base.lower() for g in groups}
+        missing = [w for w in wanted if w.lower() not in known]
+        groups = [g for g in groups if g.base.lower() in {w.lower() for w in wanted}]
+        if missing:
+            print(f"not found in the saved route list: {', '.join(missing)}")
         if not groups:
             print(f"none of these routes found: {args.only}")
             return 1
@@ -295,7 +303,11 @@ def run_collect(client: AmtsClient, masters: Masters, args: Any) -> int:
         print(problem)
         return 1
     plain = args.plain or args.once
-    collector = Collector(client, groups, root, fleet=fleet, gap_s=args.gap, on_event=print if plain else None)
+    # A few chosen routes are asked every minute; a sweep of all routes can't keep up with that, so it keeps 3 minutes.
+    every = args.every if args.every else (60.0 if args.only else ACTIVE_S)
+    collector = Collector(
+        client, groups, root, fleet=fleet, gap_s=args.gap, active_s=every, on_event=print if plain else None
+    )
     try:
         if args.once:
             started = time.time()

@@ -168,3 +168,17 @@ def test_rows_written_by_the_screen_helpers_are_the_same_as_the_collector(world)
     c = world.make(groups("71/1sh"))
     c.step()
     assert len(read_csv(c.files.path("positions", DAY))) == 7 and T0
+
+
+def test_header_shows_the_active_interval(world):
+    c = world.make(groups("a"), active_s=60)
+    assert "routes with buses every 60s" in screen(CollectUI(c))
+
+
+def test_only_with_a_wrong_name_says_which_one(masters, make_client, capsys):
+    client, seen = make_client()
+    rows = masters.rows("routes")
+    good = rows[0]["strRouteNo"].rsplit("-", 1)[0]
+    main(["collect", "--once", "--only", f"{good},nope-route", "--plain"], client=client, masters=masters)
+    out = capsys.readouterr().out
+    assert "not found in the saved route list: nope-route" in out and "routes with buses every 60" in out

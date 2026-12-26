@@ -1200,6 +1200,13 @@ def main(argv: list[str] | None = None, *, client: AmtsClient | None = None, mas
     parser.add_argument(
         "--gap", type=float, default=4.0, help="with 'collect': seconds to wait after each request (min 2)"
     )
+    parser.add_argument(
+        "--every",
+        type=float,
+        default=0.0,
+        help="with 'collect': seconds before a route that has buses is asked again "
+        "(default 60 with --only, else 180; minimum 10)",
+    )
     parser.add_argument("--csv", metavar="FILE", help="with 'fleet': write the list to this CSV file")
     parser.add_argument("--route", help="with 'fleet': only this route number, for example 71/1sh")
     parser.add_argument("--no-refresh", action="store_true", help="do not download saved lists at start")
