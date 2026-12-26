@@ -1,6 +1,5 @@
 """The collector: grouping, scheduling, CSV files, failures, restart, lock. No network, a fake clock."""
 
-import csv
 import json
 import os
 from datetime import datetime
@@ -10,6 +9,7 @@ import httpx
 import pytest
 
 from amts import collector as col
+from amts import gzcsv
 from amts.api import IST, AmtsClient
 from amts.collector import Collector, RouteGroup, build_groups, running_buses
 from amts.fleet import Fleet
@@ -20,6 +20,23 @@ T0 = datetime(2026, 12, 25, 14, 0, 0, tzinfo=IST).timestamp()  # a minute after 
 
 def load(name):
     return json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def bus_body(regno, vid, lat, lon, gps, trip_route=None):
+    """The per-bus answer: GPS always, stops of a trip only when trip_route is given."""
+    body = load("vehicle_trip")
+    live = dict(
+        body["LiveLocation"][0], vehiclenumber=regno, vehicleid=vid, latitude=lat, longitude=lon, lastrefreshon=gps
+    )
+    body["LiveLocation"] = [live]
+    if trip_route:
+        live["routeno"] = trip_route
+        for r in body["RouteDetails"]:
+            r["routeno"], r["busno"] = trip_route, regno
+    else:
+        body["RouteDetails"] = []
+        body["Message"], body["Issuccess"], body["RowCount"] = "No data found", False, 0
+    return body
 
 
 def empty_route():
@@ -38,10 +55,19 @@ class World:
         self.asked: list[int] = []
         self.default = load("route_tracking_full")
 
+        self.vehicle_bodies: dict[int, object] = {}  # vehicle id -> body, or an int HTTP status
+        self.asked_buses: list[int] = []
+
         def handler(request: httpx.Request) -> httpx.Response:
-            rid = json.loads(request.content)["routeid"]
-            self.asked.append(rid)
-            item = self.bodies.get(rid, self.default)
+            payload = json.loads(request.content)
+            if request.url.path.endswith("GetVehicleTripDetails_v2"):
+                vid = payload["vehicleid"]
+                self.asked_buses.append(vid)
+                item = self.vehicle_bodies.get(vid, bus_body("X-0", vid, 23.0, 72.58, "25-12-2026 13:59:30"))
+            else:
+                rid = payload["routeid"]
+                self.asked.append(rid)
+                item = self.bodies.get(rid, self.default)
             if isinstance(item, int):
                 return httpx.Response(item, text="no")
             return httpx.Response(200, json=item)
@@ -56,6 +82,7 @@ class World:
         return self.t
 
     def make(self, groups, **kw):
+        kw.setdefault("flush_s", 0)  # write at once, so a test can read the file straight away
         return Collector(self.client, groups, self.root, clock=self.clock, **kw)
 
     def run(self, c, seconds, tick=1.0):
@@ -77,8 +104,8 @@ def groups(*bases):
 
 
 def read_csv(path):
-    with open(path, encoding="utf-8", newline="") as f:
-        return list(csv.DictReader(f))
+    """Rows of a .csv.gz (the collector's own writer, read through the same code the program uses)."""
+    return gzcsv.read_dicts(path.read_bytes())[0]
 
 
 DAY = "2026-12-25"
@@ -361,12 +388,14 @@ def test_a_new_day_gets_a_new_file(world):
 
 
 def test_a_file_with_other_columns_is_moved_aside(world):
-    path = world.root / "positions" / f"{DAY}.csv"
+    path = world.root / "positions" / f"{DAY}.csv.gz"
     path.parent.mkdir(parents=True)
-    path.write_text("a,b,c\n1,2,3\n", encoding="utf-8")
+    path.write_bytes(gzcsv.pack(["a", "b", "c"], [[1, 2, 3]]))
     c = world.make(groups("71/1sh"))
     c.step()
-    assert (world.root / "positions" / f"{DAY}_old.csv").read_text(encoding="utf-8").startswith("a,b,c")
+    assert gzcsv.read_dicts((world.root / "positions" / f"{DAY}_old.csv.gz").read_bytes())[0] == [
+        {"a": "1", "b": "2", "c": "3"}
+    ]
     assert read_csv(path)[0]["regno"]
 
 
@@ -455,3 +484,24 @@ def test_active_interval_is_adjustable_and_has_a_floor(world):
     assert c.routes["71/1sh"].interval == 60 and c.routes["71/1sh"].next_due == pytest.approx(T0 + 60, abs=1)
     assert c.view().active_s == 60
     assert world.make(groups("a"), active_s=1).active_s == col.MIN_ACTIVE_S
+
+
+@pytest.mark.parametrize("message", ["Data not found", "No Data Found", "No data found"])
+def test_an_empty_route_is_not_a_failure(world, message):
+    world.bodies[4508] = {"issuccess": False, "message": message, "data": None}
+    c = world.make(groups("a"))
+    c.step()
+    st = c.routes["a"]
+    assert c.totals.failed == 0 and c.totals.ok == 1 and st.failures == 0 and st.last_error == ""
+    assert st.interval == col.QUIET_START_S  # treated like a route with no buses: asked again in 5 minutes
+    assert read_csv(c.files.path("health", DAY))[0]["result"] == "ok"
+
+
+def test_many_empty_routes_in_a_row_do_not_stop_the_collector(world):
+    for i in range(8):
+        world.bodies[4508 + i] = {"issuccess": False, "message": "Data not found", "data": None}
+    c = world.make(groups(*"abcdefgh"), gap_s=2)
+    for _ in range(8):
+        c.step()
+        world.t += 3
+    assert c.totals.ok == 8 and c.breaker_until == 0

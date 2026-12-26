@@ -135,7 +135,7 @@ def test_collect_once_command_saves_and_prints(masters, make_client, capsys):
     assert "routes asked 1 of 1" in out and "positions file:" in out
     assert len([r for r in seen if r.url.path.endswith("SearchByRouteDetails_v4")]) == 1
     root = masters.root.parent
-    assert list((root / "health").glob("*.csv")) and not (root / ".collector.lock").exists()
+    assert list((root / "health").glob("*.csv.gz")) and not (root / ".collector.lock").exists()
 
 
 def test_collect_only_filters_and_unknown_route_is_reported(masters, make_client, capsys):
@@ -182,3 +182,122 @@ def test_only_with_a_wrong_name_says_which_one(masters, make_client, capsys):
     main(["collect", "--once", "--only", f"{good},nope-route", "--plain"], client=client, masters=masters)
     out = capsys.readouterr().out
     assert "not found in the saved route list: nope-route" in out and "routes with buses every 60" in out
+
+
+# ---- the idle lane on the screen ----
+
+
+def lane_world(world, tmp_path, **kw):
+    from test_collector import bus_body
+    from test_lane import iso
+
+    fleet = Fleet(tmp_path / "fleet.db")
+    fleet.record([("71/1sh", "ABAC-66", 1666)], "route", when=iso(T0 - 3600))
+    fleet.record([("71/1sh", "ABAC-67", 1667)], "route", when=iso(T0 - 7200))
+    world.vehicle_bodies[1666] = bus_body("ABAC-66", 1666, 23.0, 72.58, "25-12-2026 13:59:40")
+    world.vehicle_bodies[1667] = bus_body("ABAC-67", 1667, 23.0, 72.59, "25-12-2026 13:59:41", trip_route="9/1-D")
+    c = world.make(groups("71/1sh"), fleet=fleet, gap_s=2, **kw)
+    c.step()
+    world.t += 3
+    c.step()
+    world.t += 3
+    c.step()
+    world.t += 3
+    return c, fleet
+
+
+def test_idle_line_shows_the_fleet_and_what_was_found(world, tmp_path):
+    c, fleet = lane_world(world, tmp_path)
+    t = screen(CollectUI(c, fleet))
+    assert "Idle      ON | fleet 9 buses" in t and "listed by routes 7" in t
+    assert "first look 1" in t and "elsewhere 1" in t and "asked 2, rows saved 2, trips found 1" in t
+
+
+def test_idle_line_when_off_or_without_a_registry(world, tmp_path):
+    c, fleet = lane_world(world, tmp_path)
+    ui = CollectUI(c, fleet)
+    ui.on_key(ord("i"))
+    assert not c.idle_on and "Idle      OFF (press i)" in screen(ui)
+    ui.on_key(ord("i"))
+    assert c.idle_on and "Idle      ON" in screen(ui)
+    assert "Idle      not available" in screen(CollectUI(world.make(groups("a"))))
+
+
+def test_t_switches_to_the_table_of_buses(world, tmp_path):
+    c, fleet = lane_world(world, tmp_path)
+    ui = CollectUI(c, fleet)
+    ui.on_key(ord("t"))
+    t = screen(ui)
+    assert ui.mode == "buses" and "GPS age" in t
+    assert "ABAC-66" in t and "first look" in t and "ABAC-67" in t and "trip on 9/1" in t
+    assert "ABAC-70" in t and "a route request has it" in t
+    ui.on_key(ord("s"))
+    assert ui.bus_sort == "state"
+    ui.on_key(ord("t"))
+    assert ui.mode == "routes" and "Buses" in screen(ui)
+
+
+def test_f_on_a_bus_asks_it_next_and_a_listed_bus_cannot_be_asked(world, tmp_path):
+    c, fleet = lane_world(world, tmp_path)
+    ui = CollectUI(c, fleet)
+    ui.on_key(ord("t"))
+    ui.sort = "due"
+    rows = ui.bus_rows(c.view())
+    listed = next(i for i, r in enumerate(rows) if r.listed_now)
+    ui.cursor = listed
+    ui.on_key(ord("f"))
+    assert "is listed by a route now" in screen(ui)
+    free = next(i for i, r in enumerate(rows) if not r.listed_now)
+    ui.cursor = free
+    ui.on_key(ord("f"))
+    assert "will be asked when no route is due" in screen(ui)
+    assert c.lane.slots[rows[free].key].next_due < 0
+
+
+def test_once_also_asks_each_fleet_bus_once(world, tmp_path):
+    c, fleet = lane_world(world, tmp_path)  # a fresh collector below does the one-time run
+    again = world.make(groups("71/1sh"), fleet=fleet, gap_s=2)
+    again.run_once(on_wait=lambda: setattr(world, "t", world.t + 1))
+    assert again.view().lane.probes == 2
+    from amts.collect_ui import _summary
+
+    assert any("buses without a trip: 2 asked" in line for line in _summary(again))
+
+
+def test_no_idle_option_and_idle_max(masters, make_client, capsys):
+    client, seen = make_client()
+    main(["collect", "--once", "--limit", "1", "--plain", "--no-idle"], client=client, masters=masters)
+    assert "buses without a trip: not asked about" in capsys.readouterr().out
+    client, seen = make_client()
+    main(["collect", "--once", "--limit", "1", "--plain", "--idle-max", "5"], client=client, masters=masters)
+    assert "buses without a trip:" in capsys.readouterr().out
+
+
+def test_once_ends_even_when_the_pass_takes_longer_than_a_bus_interval(world, tmp_path):
+    """Real life: 60 buses at 4 s each is 4 minutes, but a moving bus is due again after 45 s. --once must still end."""
+    from test_collector import bus_body
+    from test_lane import iso
+
+    fleet = Fleet(tmp_path / "fleet.db")
+    for i in range(10):
+        fleet.record([("71/1sh", f"ABAC-{90 + i}", 1700 + i)], "route", when=iso(T0 - 3600 - i))
+        world.vehicle_bodies[1700 + i] = bus_body(f"ABAC-{90 + i}", 1700 + i, 23.0, 72.6, "25-12-2026 13:59:40")
+    c = world.make(groups("71/1sh"), fleet=fleet, gap_s=2)
+    steps = {"n": 0}
+
+    def wait():
+        steps["n"] += 1
+        assert steps["n"] < 500, "run_once did not end"
+        world.t += 100  # far longer than any bus interval or route interval
+
+    asked_before = len(world.asked)
+    c.run_once(on_wait=wait)
+    assert set(range(1700, 1710)) <= set(world.asked_buses)
+    assert len(world.asked_buses) == len(set(world.asked_buses))  # no bus twice
+    assert len(world.asked) - asked_before == 1  # the route was asked once, never again
+
+
+def test_once_asks_only_routes_unless_idle_max_is_given(masters, make_client, capsys):
+    client, seen = make_client()
+    main(["collect", "--once", "--limit", "1", "--plain"], client=client, masters=masters)
+    assert "buses without a trip: not asked about" in capsys.readouterr().out

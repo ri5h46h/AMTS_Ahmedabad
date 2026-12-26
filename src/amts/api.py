@@ -101,8 +101,9 @@ class Envelope:
 
     @property
     def no_data(self) -> bool:
-        """True for the API's "No Data Found" / "No data found" answers."""
-        return bool(self.message) and "no data" in self.message.lower()
+        """True for the API's "No Data Found" / "No data found" / "Data not found" answers (an empty result)."""
+        text = (self.message or "").lower()
+        return "no data" in text or "data not found" in text
 
     def require_ok(self) -> Envelope:
         """Raise unless the call worked. A plain "no data" answer is allowed through."""

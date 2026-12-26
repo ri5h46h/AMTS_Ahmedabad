@@ -104,6 +104,19 @@ def _bresenham(c0: int, r0: int, c1: int, r1: int):
             r0 += sr
 
 
+def add_scale_bar(canvas: list[list[tuple[str, str]]], w: int, h: int, vp: Viewport) -> None:
+    """Draw a scale bar such as +---+ 1 km on the last row."""
+    target = vp.m_per_col * 14
+    nice = next((n for n in (50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000) if n >= target), 20000)
+    cols = max(3, round(nice / vp.m_per_col))
+    bar = "+" + "-" * (cols - 2) + "+"
+    label = f"{nice / 1000:g} km" if nice >= 1000 else f"{nice} m"
+    for start, chunk in ((1, bar), (cols + 2, label)):
+        for i, ch in enumerate(chunk):
+            if 0 <= start + i < w and 0 <= h - 1 < len(canvas):
+                canvas[h - 1][start + i] = (ch, "dim")
+
+
 def render(
     w: int,
     h: int,
@@ -162,13 +175,7 @@ def render(
         label = f"({b.label})" if b.halted else b.label + arrow(b.heading) + ("?" if b.idle else "")
         text(c - len(label) // 2, r, label, "sel" if b.selected else (b.style or "bold"))
 
-    # scale bar
-    target = vp.m_per_col * 14
-    nice = next((n for n in (50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000) if n >= target), 20000)
-    cols = max(3, round(nice / vp.m_per_col))
-    bar = "+" + "-" * (cols - 2) + "+"
-    text(1, h - 1, bar, "dim")
-    text(cols + 2, h - 1, f"{nice / 1000:g} km" if nice >= 1000 else f"{nice} m", "dim")
+    add_scale_bar(canvas, w, h, vp)
     return canvas
 
 

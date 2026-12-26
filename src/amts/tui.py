@@ -33,7 +33,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from amts import mapview
+from amts import citymap, mapview
 from amts.api import (
     IST,
     MAX_RETRIES,
@@ -48,6 +48,7 @@ from amts.api import (
     parse_route_live,
 )
 from amts.fleet import Fleet, base_route_no, plate_key, record_live_route
+from amts.fleetdata import FleetBus, PositionFeed
 from amts.geo import ON_ROUTE_M, Leg
 from amts.idle import MAX_CHECK, IdleResult, check_bus
 from amts.masters import Masters, RefreshResult, Shapes, age_text
@@ -56,6 +57,16 @@ from amts.status import Check, check_all, format_check
 # GPS age thresholds (provisional; the server gives no "stale" flag we trust).
 GPS_FRESH_S = 120
 GPS_STALE_S = 600
+
+AUTO_IDLE_S = 20.0  # seconds between two automatic checks of missing buses (one bus per check)
+FLEET_SORTS = ["newest GPS", "route", "bus"]
+AUTO_STEPS = [10, 15, 20, 25, 30, 45, 60, 90, 120]
+
+
+def dur_text(seconds: float) -> str:
+    seconds = round(seconds)
+    return f"{seconds} s" if seconds < 90 else f"{seconds / 60:.0f} min"
+
 
 ENTER_KEYS = {10, 13, curses.KEY_ENTER}
 BACKSPACE_KEYS = {127, 8, curses.KEY_BACKSPACE}
@@ -69,6 +80,11 @@ HELP = [
     "f  refresh now (live screens: this view; home: download the saved lists)",
     "t  check every endpoint (status)       ?  this help       q  quit (from home)",
     "On a route:  m  map of the route line     i  check buses seen on this route before but missing now",
+    "             a  automatic check of those buses on / off      [ ]  seconds between two checks",
+    "F  fleet: every bus the collector saved today (latest fix), from data/positions. Needs amts collect running.",
+    "             s sort   x hide old fixes   m city map   Enter open bus   f reread the file",
+    "City map:    arrows pan  + / - zoom  0 fit all  b / B next / previous bus  c centre  Enter open bus",
+    "             far out: o trip  ? no trip  . old fix  2..9 or * several buses in one cell; zoomed in: plate and arrow",
     "On the map:  arrows or h j k l  pan      + / -  zoom      0  fit the route      b  next bus",
     "             c  centre on the bus        d  other direction",
     "",
@@ -78,7 +94,10 @@ HELP = [
     "    the API's own next-stop fields are empty or late. 'ARRIVED' = within 150 m of the last stop.",
     "  - Route tracking lists only buses with an ACTIVE TRIP. A bus can drive the route with GPS on and no",
     "    trip, and then it is missing. The registry (data/fleet.db) remembers buses seen on each route;",
-    "    'i' asks about the missing ones, one request each, and shows where they are.",
+    "    'i' asks about the missing ones, one request each, and shows where they are. While a route is on",
+    "    screen the program also checks them by itself, one bus every 20 s (a / [ ] change it); only checks",
+    "    made with i are written to data/logs/idle_checks.csv. The collector (amts collect) saves every",
+    "    position of such buses to the day's CSV; the explorer does not write position files.",
     "  - A bus with no trip: from two GPS fixes (a minute or more apart) we say moving or not moving. On the",
     "    route line and moving: we guess its direction from the movement. Near the first or last stop and not",
     "    moving, or GPS silent over 10 min: HALTED. [ASSUMED] means OUR guess of the route (the one where it",
@@ -260,6 +279,8 @@ class App:
         fleet: Fleet | None = None,
         shapes: Shapes | None = None,
         log_dir: Path | None = None,
+        auto_idle_s: float = AUTO_IDLE_S,
+        positions_dir: Path | None = None,
     ) -> None:
         self.client = client
         self.masters = masters
@@ -272,7 +293,13 @@ class App:
         self.idle: dict[str, dict[str, IdleResult]] = {}  # base route number -> plate key -> result
         self.idle_running = False
         self.idle_note = ""
+        self._idle_lock = threading.Lock()  # one check at a time, by hand (i) or automatic
+        self.auto_idle = auto_idle_s > 0  # check the missing buses of the route on screen by itself
+        self.auto_gap = min(max(auto_idle_s, AUTO_STEPS[0]), AUTO_STEPS[-1]) if auto_idle_s > 0 else AUTO_IDLE_S
+        self.auto_next = 0.0
         self.clock = lambda: datetime.now(IST)  # tests replace this
+        self.feed = PositionFeed(positions_dir) if positions_dir else None  # the collector's saved positions
+        self.feed_wake = threading.Event()
         self.interval = max(10.0, interval)
         self.max_age_s = max_age_s
         self.view = View("home")
@@ -378,8 +405,22 @@ class App:
             except Exception as exc:
                 self.leg_errors[rid] = (time.time(), str(exc))
 
+    def _legs_for(self, view: RouteLive) -> list[tuple[Any, Leg | None]]:
+        return [(d, self.legs.get(d.route_id) if d.route_id is not None else None) for d in view.directions]
+
+    def _check_one(self, sighting: Any, route_no: str, legs: list, log_path: Path | None) -> IdleResult:
+        assert self.client is not None
+        vid = sighting.vehicle_id or self._vehicle_id_for(sighting.regno)
+        latest = self.fleet.routes_of(sighting.regno) if self.fleet else []
+        result = check_bus(
+            self.client, sighting.regno, vid, route_no, legs, log_path,
+            fleet=self.fleet, last_route=latest[0].route_no if latest else None, now=self.clock(),
+        )  # fmt: skip
+        self.idle.setdefault(route_no, {})[plate_key(sighting.regno)] = result
+        return result
+
     def start_idle_check(self) -> None:
-        """Ask the per-bus endpoint about buses of this route that are not in live tracking."""
+        """Ask the per-bus endpoint about buses of this route that are not in live tracking (the key i, by hand)."""
         live = self._live()
         if self.idle_running or self.client is None or not live or not isinstance(live.view, RouteLive):
             return
@@ -389,31 +430,97 @@ class App:
         if not missing:
             self.say("nothing to check: every bus seen on this route before is in the live list")
             return
+        if not self._idle_lock.acquire(blocking=False):
+            return  # an automatic check is running right now; it takes a few seconds
         todo = missing[:MAX_CHECK]
-        legs = [(d, self.legs.get(d.route_id) if d.route_id is not None else None) for d in view.directions]
+        legs = self._legs_for(view)
         self.idle_running = True
 
         def work() -> None:
             try:
                 for n, sighting in enumerate(todo, 1):
                     self.idle_note = f"checking {n}/{len(todo)}: {sighting.regno}"
-                    vid = sighting.vehicle_id or self._vehicle_id_for(sighting.regno)
-                    assert self.client is not None
-                    latest = self.fleet.routes_of(sighting.regno) if self.fleet else []
-                    result = check_bus(
-                        self.client, sighting.regno, vid, route_no, legs, self.log_path,
-                        fleet=self.fleet, last_route=latest[0].route_no if latest else None, now=self.clock(),
-                    )  # fmt: skip
-                    self.idle.setdefault(route_no, {})[plate_key(sighting.regno)] = result
+                    self._check_one(sighting, route_no, legs, self.log_path)  # a check by hand goes to idle_checks.csv
                 self.idle_note = f"checked {len(todo)} buses just now"
             except Exception as exc:
                 self.idle_note = f"check stopped: {exc!r}"
             finally:
+                self.auto_next = time.time() + self.auto_gap
                 self.idle_running = False
+                self._idle_lock.release()
 
         threading.Thread(target=work, daemon=True).start()
         if len(missing) > len(todo):
             self.say(f"checking the first {len(todo)} of {len(missing)} missing buses")
+
+    # ---- automatic checks of the missing buses ----
+
+    def watch_list(self, route_no: str) -> list[Any]:
+        """The buses the automatic check looks after: missing from the live list, most recently seen first, at most MAX_CHECK."""
+        missing = sorted(self.missing.get(route_no, []), key=lambda s: s.last_seen, reverse=True)
+        return missing[:MAX_CHECK]
+
+    def auto_tick(self) -> bool:
+        """Check ONE missing bus of the route on screen, if it is time. True if a request was made."""
+        if not self.auto_idle or self.client is None or self.fleet is None or self.view.mode not in ("route", "map"):
+            return False
+        now = time.time()
+        live = self._live()
+        if now < self.auto_next or not live or not isinstance(live.view, RouteLive):
+            return False
+        route_no = base_route_no(live.view.route_no)
+        watch = self.watch_list(route_no)
+        if not watch:
+            return False
+        if not self._idle_lock.acquire(blocking=False):
+            return False
+        self.idle_running = True
+        try:
+            done = self.idle.get(route_no, {})
+            # the bus that was checked longest ago (a bus never checked comes first)
+            sighting = min(
+                watch, key=lambda s: done[plate_key(s.regno)].checked_at if plate_key(s.regno) in done else 0.0
+            )
+            self.idle_note = f"auto: checking {sighting.regno}"
+            result = self._check_one(
+                sighting, route_no, self._legs_for(live.view), None
+            )  # no CSV line for automatic checks
+            self.idle_note = f"auto: checked {sighting.regno}" + (f" ({result.error})" if result.error else "")
+            return True
+        except Exception as exc:
+            self.idle_note = f"auto check stopped: {exc!r}"
+            return False
+        finally:
+            self.auto_next = time.time() + self.auto_gap
+            self.idle_running = False
+            self._idle_lock.release()
+
+    def auto_loop(self) -> None:
+        while not self.quit:
+            try:
+                self.auto_tick()
+            except Exception:
+                pass  # an extra must never break the screen
+            time.sleep(1.0)
+
+    def toggle_auto(self) -> None:
+        self.auto_idle = not self.auto_idle
+        self.auto_next = time.time() + (self.auto_gap if self.auto_idle else 0)
+        self.say(
+            "automatic check of missing buses: "
+            + (f"on, one bus every {self.auto_gap:g} s" if self.auto_idle else "off")
+        )
+
+    def change_auto_gap(self, direction: int) -> None:
+        i = min(range(len(AUTO_STEPS)), key=lambda j: abs(AUTO_STEPS[j] - self.auto_gap))
+        self.auto_gap = float(AUTO_STEPS[min(max(i + direction, 0), len(AUTO_STEPS) - 1)])
+        self.say(f"one missing bus is checked every {self.auto_gap:g} s")
+
+    def auto_text(self, route_no: str) -> str:
+        n = len(self.watch_list(route_no))
+        if not self.auto_idle:
+            return "auto-check OFF (a turns it on)"
+        return f"auto-check ON: one bus every {self.auto_gap:g} s, all {n} take about {dur_text(n * self.auto_gap)}  (a on/off, [ ] seconds)"
 
     def _vehicle_id_for(self, regno: str) -> int | None:
         row = self.masters.find_vehicle(regno)
@@ -428,8 +535,50 @@ class App:
                 continue
             self.fetch_live(target)
 
+    def feed_loop(self) -> None:
+        """Read the collector's file while the fleet screen or the city map is open. Reads only, never asks the server."""
+        while not self.quit:
+            self.feed_wake.wait(timeout=3.0)
+            self.feed_wake.clear()
+            if self.quit:
+                return
+            if self.feed is not None and self.view.mode in ("fleet", "city"):
+                self.feed.refresh(self.clock())
+
+    def open_fleet(self, mode: str = "fleet") -> None:
+        if self.feed is None:
+            self.say("no data folder for the collector's positions")
+            return
+        if self.view.mode == mode:
+            return
+        if self.view.mode in ("fleet", "city"):
+            self.view = View(mode, {"sort": 0, "hide_stale": False, "sel": None, "vp": None})
+        else:
+            self.go(mode, sort=0, hide_stale=False, sel=None, vp=None)
+        self.feed_wake.set()
+
+    def fleet_buses(self) -> list[FleetBus]:
+        """Buses for the fleet screen and city map, in the order chosen with s (hide old fixes with x)."""
+        if self.feed is None:
+            return []
+        st = self.view.state
+        now = self.clock()
+        buses = self.feed.snapshot()
+        if st.get("hide_stale"):
+            buses = [b for b in buses if b.age(now) <= GPS_STALE_S]
+        sort = FLEET_SORTS[st.get("sort", 0) % len(FLEET_SORTS)]
+        if sort == "newest GPS":
+            buses.sort(key=lambda b: (-b.gps_time.timestamp(), b.regno))
+        elif sort == "route":
+            buses.sort(key=lambda b: (b.route or "~" + b.last_route, b.regno))
+        else:
+            buses.sort(key=lambda b: plate_key(b.regno))
+        return buses
+
     def start_live_thread(self) -> None:
         threading.Thread(target=self.live_loop, daemon=True).start()
+        threading.Thread(target=self.auto_loop, daemon=True).start()
+        threading.Thread(target=self.feed_loop, daemon=True).start()
 
     def refresh_masters(self, *, force: bool) -> None:
         if self.refreshing or self.client is None:
@@ -487,6 +636,8 @@ class App:
         live = self.live.get(self.target) if self.target else None
         if mode == "route":
             return len(self.route_rows())
+        if mode == "fleet":
+            return len(self.fleet_buses())
         if mode == "bus":
             return len(live.view.stops) if live and isinstance(live.view, BusTrip) else 0
         if mode == "board":
@@ -512,6 +663,10 @@ class App:
             return
         if mode == "map" and self._key_map(k):
             return
+        if mode == "city" and self._key_city(k):
+            return
+        if mode == "fleet" and self._key_fleet(k):
+            return
         if k in (ESC, ord("q")):
             if mode == "home":
                 if k == ord("q"):
@@ -533,13 +688,22 @@ class App:
             if mode != "status":
                 self.go("status")
             self.start_status()
+        elif k == ord("F") and mode in ("home", "route", "bus", "board", "fleet", "city"):
+            self.open_fleet("fleet")
         elif k == ord("f"):
-            if mode == "home":
+            if mode in ("fleet", "city"):
+                if self.feed is not None:
+                    self.feed.refresh(self.clock(), force=True)
+            elif mode == "home":
                 self.refresh_masters(force=True)
             elif self.target:
                 self.wake.set()
         elif k == ord("i") and mode == "route":
             self.start_idle_check()
+        elif k == ord("a") and mode in ("route", "map"):
+            self.toggle_auto()
+        elif k in (ord("["), ord("]")) and mode in ("route", "map"):
+            self.change_auto_gap(-1 if k == ord("[") else 1)
         elif k == ord("m") and mode == "route":
             self.open_map()
         elif k in ENTER_KEYS:
@@ -598,6 +762,60 @@ class App:
         else:
             return False
         return True
+
+    def _key_fleet(self, k: int) -> bool:
+        st = self.view.state
+        if k == ord("s"):
+            st["sort"] = (st.get("sort", 0) + 1) % len(FLEET_SORTS)
+        elif k == ord("x"):
+            st["hide_stale"] = not st.get("hide_stale")
+            self.view.cursor = 0
+        elif k in (ord("m"), ord("M")):
+            self.open_fleet("city")
+        else:
+            return False
+        return True
+
+    def _key_city(self, k: int) -> bool:
+        st = self.view.state
+        vp = st.get("vp")
+        w, h = st.get("size", (80, 20))
+        buses = self.fleet_buses()
+        dx, dy = max(2, w // 4), max(1, h // 4)
+        moves = {curses.KEY_LEFT: (-dx, 0), ord("h"): (-dx, 0), curses.KEY_RIGHT: (dx, 0), ord("l"): (dx, 0),
+                 curses.KEY_UP: (0, dy), ord("k"): (0, dy), curses.KEY_DOWN: (0, -dy), ord("j"): (0, -dy)}  # fmt: skip
+        keys = [plate_key(b.regno) for b in buses]
+        cur = next((b for b in buses if plate_key(b.regno) == st.get("sel")), None)
+        if k in moves and vp is not None:
+            st["vp"] = mapview.pan(vp, *moves[k])
+        elif k in (ord("+"), ord("=")) and vp is not None:
+            st["vp"] = mapview.zoom(vp, 1 / 1.5)
+        elif k in (ord("-"), ord("_")) and vp is not None:
+            st["vp"] = mapview.zoom(vp, 1.5)
+        elif k == ord("0"):
+            st["vp"] = None  # fit all buses on the next draw
+        elif k in (ord("b"), ord("B")) and keys:
+            i = keys.index(st["sel"]) if st.get("sel") in keys else -1
+            st["sel"] = keys[(i + (1 if k == ord("b") else -1)) % len(keys)]
+            cur = next(b for b in buses if plate_key(b.regno) == st["sel"])
+            if vp is not None:
+                st["vp"] = citymap.centred_on(self._city_bus(cur, self.clock()), vp)
+        elif k == ord("c") and cur is not None and vp is not None:
+            st["vp"] = citymap.centred_on(self._city_bus(cur, self.clock()), vp)
+        elif k == ord("x"):
+            st["hide_stale"] = not st.get("hide_stale")
+        elif k in ENTER_KEYS and cur is not None:
+            self._open_bus(cur.vehicle_id or self._vehicle_id_for(cur.regno), cur.regno)
+        elif k in (ord("m"), ord("M")):
+            self.open_fleet("fleet")
+        else:
+            return False
+        return True
+
+    def _city_bus(self, b: FleetBus, now: datetime, selected: bool = False) -> citymap.CityBus:
+        age = b.age(now)
+        kind = "stale" if age > GPS_STALE_S else ("trip" if b.has_trip else "idle")
+        return citymap.CityBus(mapview.short_label(b.regno), b.lat, b.lon, b.heading, kind, gps_style(age), selected)
 
     def _move(self, k: int) -> None:
         v = self.view
@@ -672,6 +890,11 @@ class App:
                 self.go(
                     "board", replace=True, station_id=int(row["stationid"]), title=str(row.get("displaysationname", ""))
                 )
+        elif mode == "fleet":
+            buses = self.fleet_buses()
+            if buses:
+                b = buses[min(v.cursor, len(buses) - 1)]
+                self._open_bus(b.vehicle_id or self._vehicle_id_for(b.regno), b.regno)
         elif mode == "route":
             rows = self.route_rows()
             if rows:
@@ -701,9 +924,9 @@ class App:
         if h < 6 or w < 40:
             scr.put(0, 0, "terminal too small", "warn")
             return
-        if self.view.mode == "map":
+        if self.view.mode in ("map", "city"):
             self._header(scr, w)
-            self._draw_map(scr, h, w)
+            (self._draw_map if self.view.mode == "map" else self._draw_city)(scr, h, w)
             self._footer(scr, h, w)
             return
         body = getattr(self, f"_draw_{self.view.mode}")
@@ -719,6 +942,8 @@ class App:
             "search": f"find {self.view.state.get('kind', '')}",
             "route": "route",
             "map": "map",
+            "fleet": "fleet (collector data)",
+            "city": "city map (collector data)",
             "bus": "bus",
             "board": "stop board",
             "status": "status",
@@ -732,10 +957,12 @@ class App:
             scr.put(h - 1, 0, fit(self.message, w), "warn")
             return
         keys = {
-            "home": "r route  v bus  / stop  f download lists  t status  ? help  q quit",
+            "home": "r route  v bus  / stop  F fleet  f download lists  t status  ? help  q quit",
             "search": "type to filter  Up/Down choose  Enter open  Esc cancel",
             "route": "Up/Down choose  Enter open bus  m map  i check missing buses  f refresh  Esc back",
             "map": "arrows pan  +/- zoom  0 fit  b next bus  c centre  d direction  i check missing  Esc back",
+            "fleet": "Up/Down choose  Enter open bus  s sort  x hide old fixes  m city map  f reread  Esc back",
+            "city": "arrows pan  +/- zoom  0 fit  b/B next/previous bus  c centre  Enter open bus  x hide old  m list  Esc back",
             "bus": "Up/Down scroll  f refresh  Esc back",
             "board": "Up/Down choose  Enter open bus  f refresh  Esc back",
             "status": "t run again  Esc back",
@@ -796,7 +1023,12 @@ class App:
             lines.append(Line(self.refresh_note, style))
         if not m.count("routes"):
             lines.append(Line("No routes saved yet. Wait for the download to finish, or press f.", "warn"))
-        lines += [Line(""), Line("r find a route    v find a bus    / find a stop    t endpoint status    ? help")]
+        lines += [
+            Line(""),
+            Line(
+                "r find a route    v find a bus    / find a stop    F buses saved by the collector    t endpoint status    ? help"
+            ),
+        ]
         return lines, None
 
     def _draw_help(self, w: int) -> tuple[list[Line], int | None]:
@@ -897,10 +1129,11 @@ class App:
             lines.append(
                 Line(
                     f"Seen on this route before, not in the live list now ({len(missing)})   "
-                    f"press i to check where they are",
+                    f"press i to check them all now",
                     "cyan",
                 )
             )
+            lines.append(Line(f"    {self.auto_text(route_no)}", "dim"))
             if self.idle_running or self.idle_note:
                 lines.append(Line(f"    {self.idle_note}", "warn" if self.idle_running else "dim"))
             results = self.idle.get(route_no, {})
@@ -1044,6 +1277,105 @@ class App:
             scr.put(y, 0, "no buses on this direction right now", "dim")
         note = f"{len(d.buses)} buses, arrow = heading, 66^? = no trip but moving (guess), (66) = no trip and halted (guess)"
         scr.put(y + 2, 0, fit(note, w), "dim")
+
+    def _feed_status(self, now: datetime) -> tuple[str, str]:
+        """(text, style) saying where the data comes from and how fresh the file is."""
+        f = self.feed
+        if f is None:
+            return "no data folder", "warn"
+        if f.error:
+            return f"{f.path.name if f.path else ''}: {f.error}", "warn"
+        if f.mtime == 0.0:
+            return f"no file for today yet ({f.path}). Run: uv run amts collect", "warn"
+        age = f.file_age_s() or 0.0
+        text = f"{f.path.name if f.path else ''}: {len(f.buses)} buses, {f.rows_read} rows read, file written {short_age(age)} ago"
+        if f.collector_seems_stopped():
+            return text + "  (the collector seems to be stopped, so this is old)", "warn"
+        return text, "dim"
+
+    def _draw_fleet(self, w: int) -> tuple[list[Line], int | None]:
+        st = self.view.state
+        now = self.clock()
+        buses = self.fleet_buses()
+        text, style = self._feed_status(now)
+        sort = FLEET_SORTS[st.get("sort", 0) % len(FLEET_SORTS)]
+        on_trip = sum(1 for b in buses if b.has_trip)
+        lines = [
+            Line(
+                "Buses saved by the collector today (the explorer asks the server for nothing here)", "bold", pin=True
+            ),
+            Line(text, style, pin=True),
+            Line(
+                f"{len(buses)} shown, {on_trip} with a trip, {len(buses) - on_trip} without   sorted by {sort}"
+                + ("   old fixes hidden" if st.get("hide_stale") else ""),
+                "dim",
+                pin=True,
+            ),
+            Line(f"{'bus':<11}{'route':<9}{'to':<22}{'GPS age':>8}  {'trip':<5}{'source':<8}flag", "cyan", pin=True),
+        ]
+        if not buses:
+            lines.append(
+                Line(
+                    "Nothing to show yet. Start the collector in another terminal: uv run amts collect --only 71/1sh",
+                    "dim",
+                )
+            )
+            return lines, None
+        for n, b in enumerate(buses):
+            age = b.age(now)
+            row = (
+                f"{b.regno:<11}{(b.route or '-'):<9}{b.to[:20]:<22}{short_age(age):>8}  "
+                f"{('yes' if b.has_trip else 'no'):<5}{b.source:<8}{b.flag}"
+            )
+            lines.append(Line(row, gps_style(age), item=n))
+        return lines, min(self.view.cursor, len(buses) - 1)
+
+    def _draw_city(self, scr: Any, h: int, w: int) -> None:
+        st = self.view.state
+        now = self.clock()
+        top, bottom = 1, h - 1
+        buses = self.fleet_buses()
+        info_rows = 3
+        mh = bottom - (top + 1) - info_rows
+        text, style = self._feed_status(now)
+        scr.put(top, 0, fit(f"City map  {text}", w), style or "bold")
+        if mh < 4 or w < 30:
+            scr.put(top + 2, 1, "terminal too small for the map", "warn")
+            return
+        st["size"] = (w, mh)
+        marks = [self._city_bus(b, now, plate_key(b.regno) == st.get("sel")) for b in buses]
+        if st.get("vp") is None:
+            st["vp"] = citymap.fit(marks, w, mh)
+        canvas = citymap.render(w, mh, st["vp"], marks)
+        mapview.draw(scr, top + 1, canvas)
+        y = top + 1 + mh
+        cur = next((b for b in buses if plate_key(b.regno) == st.get("sel")), None)
+        if cur is not None:
+            age = cur.age(now)
+            trip = (
+                f"route {cur.route} to {cur.to}"
+                if cur.has_trip
+                else f"no trip (last seen on route {cur.last_route or '?'})"
+            )
+            scr.put(
+                y,
+                0,
+                fit(f"{cur.regno}   {trip}   GPS {short_age(age)} ago   (Enter opens it)", w),
+                gps_style(age) or "bold",
+            )
+        else:
+            scr.put(y, 0, "b picks a bus (next), B (previous)", "dim")
+        n_trip = sum(1 for m in marks if m.kind == "trip")
+        n_idle = sum(1 for m in marks if m.kind == "idle")
+        n_old = sum(1 for m in marks if m.kind == "stale")
+        scr.put(
+            y + 1,
+            0,
+            fit(f"{len(marks)} buses: {n_trip} with a trip, {n_idle} without, {n_old} with a fix older than 10 min", w),
+            "",
+        )
+        legend = "o trip  ? no trip  . old fix  2-9/* several in one cell  (zoom in for plates and arrows)"
+        scr.put(y + 2, 0, fit(legend, w), "dim")
 
     def _bus_progress(self, d: Any, b: Any) -> Any:
         leg = self._leg_for(d)
@@ -1192,7 +1524,11 @@ def main(argv: list[str] | None = None, *, client: AmtsClient | None = None, mas
         "collect: visit every route and save positions (see amts collect --help)",
     )
     parser.add_argument("--plain", action="store_true", help="with 'collect': text lines instead of the screen")
-    parser.add_argument("--once", action="store_true", help="with 'collect': ask about every route once, then exit")
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="with 'collect': ask about every route once, then exit (buses without a trip only with --idle-max)",
+    )
     parser.add_argument("--limit", type=int, default=0, help="with 'collect': only the first N routes (a trial run)")
     parser.add_argument(
         "--only", help="with 'collect': only these route numbers, comma separated, for example 71/1sh,101sh"
@@ -1207,6 +1543,16 @@ def main(argv: list[str] | None = None, *, client: AmtsClient | None = None, mas
         help="with 'collect': seconds before a route that has buses is asked again "
         "(default 60 with --only, else 180; minimum 10)",
     )
+    parser.add_argument(
+        "--no-idle", action="store_true", help="with 'collect': do not ask about buses that have no trip"
+    )
+    parser.add_argument(
+        "--idle-max",
+        type=int,
+        default=None,
+        help="with 'collect': most buses without a trip to look after (the most recently listed ones; default 60). "
+        "With --once the buses are only asked when this is given",
+    )
     parser.add_argument("--csv", metavar="FILE", help="with 'fleet': write the list to this CSV file")
     parser.add_argument("--route", help="with 'fleet': only this route number, for example 71/1sh")
     parser.add_argument("--no-refresh", action="store_true", help="do not download saved lists at start")
@@ -1214,6 +1560,14 @@ def main(argv: list[str] | None = None, *, client: AmtsClient | None = None, mas
         "--max-age", type=float, default=6.0, help="hours before saved lists are downloaded again (0 = every start)"
     )
     parser.add_argument("--interval", type=float, default=15.0, help="seconds between live refreshes (minimum 10)")
+    parser.add_argument(
+        "--auto-idle",
+        type=float,
+        default=AUTO_IDLE_S,
+        metavar="SECONDS",
+        help="seconds between two automatic checks of buses that are missing from the route on screen "
+        "(10 to 120, default 20; 0 = off). Press a on a route to switch, [ ] to change",
+    )
     args = parser.parse_args(argv)
 
     own_client = client is None
@@ -1247,6 +1601,8 @@ def main(argv: list[str] | None = None, *, client: AmtsClient | None = None, mas
             fleet=Fleet(root / "fleet.db"),
             shapes=Shapes(root),
             log_dir=root / "logs",
+            auto_idle_s=args.auto_idle,
+            positions_dir=root / "positions",
         )
         if not args.no_refresh:
             app.refresh_masters(force=False)
