@@ -373,8 +373,10 @@ class Collector:
         flush_s: float = FLUSH_S,
         clock: Callable[[], float] = time.time,
         on_event: Callable[[str], None] | None = None,
+        on_route: Callable[[RouteGroup, RouteLive, float], None] | None = None,
     ) -> None:
         self.client = client
+        self.on_route = on_route  # called with every route answer (the web page reuses it instead of asking again)
         self.root = root
         self.fleet = fleet
         self.clock = clock
@@ -592,6 +594,11 @@ class Collector:
                     rows.append(row)
         st.buses = buses
         counts["saved"] = len(rows)
+        if self.on_route is not None:
+            try:
+                self.on_route(st.group, view, now)
+            except Exception as exc:  # a listener must never break the collector
+                self.event(f"route listener problem: {exc!r}")
 
         if buses:
             st.quiet_s, st.interval = 0.0, self.active_s
@@ -775,10 +782,11 @@ class Collector:
             if not did:
                 self._stop.wait(0.5)
 
-    def stop(self) -> None:
+    def stop(self, wait_s: float = 2.0) -> None:
+        """Stop asking. wait_s: how long to wait for a request that is on its way (its rows are then still saved)."""
         self._stop.set()
         if self._thread:
-            self._thread.join(timeout=2)
+            self._thread.join(timeout=wait_s)
         self.flush()
         self.event("stopped")
 
