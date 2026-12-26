@@ -1642,9 +1642,15 @@ def main(argv: list[str] | None = None, *, client: AmtsClient | None = None, mas
     parser.add_argument(
         "command",
         nargs="?",
-        choices=["refresh", "status", "fleet", "collect"],
+        choices=["refresh", "status", "fleet", "collect", "web"],
         help="refresh: download saved lists; status: check endpoints; fleet: print the buses seen on each route; "
-        "collect: visit every route and save positions (see amts collect --help)",
+        "collect: visit every route and save positions (see amts collect --help); "
+        "web: the web dashboard and API (see amts web --help)",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="with 'web': address to listen on (default 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8000, help="with 'web': port (default 8000)")
+    parser.add_argument(
+        "--reload", action="store_true", help="with 'web': restart when a source file changes (for development)"
     )
     parser.add_argument("--plain", action="store_true", help="with 'collect': text lines instead of the screen")
     parser.add_argument(
@@ -1678,7 +1684,9 @@ def main(argv: list[str] | None = None, *, client: AmtsClient | None = None, mas
     )
     parser.add_argument("--csv", metavar="FILE", help="with 'fleet': write the list to this CSV file")
     parser.add_argument("--route", help="with 'fleet': only this route number, for example 71/1sh")
-    parser.add_argument("--no-refresh", action="store_true", help="do not download saved lists at start")
+    parser.add_argument(
+        "--no-refresh", action="store_true", help="do not download saved lists at start (also with 'web')"
+    )
     parser.add_argument(
         "--max-age", type=float, default=6.0, help="hours before saved lists are downloaded again (0 = every start)"
     )
@@ -1692,6 +1700,11 @@ def main(argv: list[str] | None = None, *, client: AmtsClient | None = None, mas
         "(10 to 120, default 20; 0 = off). Press a on a route to switch, [ ] to change",
     )
     args = parser.parse_args(argv)
+
+    if args.command == "web":
+        from amts.web.run import run_web
+
+        return run_web(args)
 
     own_client = client is None
     # The collector backs off by itself, so its client must not retry on top of that (3 requests per failure).
