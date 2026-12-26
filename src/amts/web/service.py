@@ -42,6 +42,7 @@ from amts.web.history import History
 
 ROUTE_FRESH_S = 10.0  # a route answer this young is reused (two browser tabs must not double the load)
 ROUTE_FOR_BUS_S = 300.0  # for drawing a bus on its route, an answer this old is good enough
+ASSUME_FRESH_S = 300.0  # a check this young may put a moving bus into a direction list (as `assumed`)
 BOARD_FRESH_S = 15.0
 LEG_RETRY_S = 300.0  # after a failed shape download, wait this long before asking again
 
@@ -325,6 +326,8 @@ class Backend:
                     continue
                 missing.append(self._missing_json(s))
         missing.sort(key=lambda m: m["last_seen"] or "", reverse=True)
+        missing = self._promote_moving(directions, missing, now)
+        watch = self._watch_list(directions, missing)
         return {
             "route": g.base,
             "route_no": view.route_no or g.route_no,
@@ -336,7 +339,80 @@ class Backend:
             "missing": missing[: max(MAX_CHECK * 4, 60)],
             "missing_total": len(missing),
             "check_limit": MAX_CHECK,
+            "watch": watch,
         }
+
+    def _promote_moving(
+        self, directions: list[dict[str, Any]], missing: list[dict[str, Any]], now: float
+    ) -> list[dict[str, Any]]:
+        """A bus that the route does not list, but that a recent check found MOVING along this route's line in a known
+        direction, goes into that direction's bus list, marked `assumed`. Everything else stays in `missing`: buses
+        moving away from the line, parked buses, buses halted at a route end (their trip is over), silent GPS."""
+        by_id = {d["route_id"]: d for d in directions if d["route_id"] is not None}
+        rest = []
+        for m in missing:
+            c = m.get("checked")
+            a = c.get("assessment") if c else None
+            d = by_id.get(a.get("direction_route_id")) if a else None
+            fresh = False
+            if c and d is not None:
+                try:
+                    fresh = now - datetime.fromisoformat(c["checked_at"]).timestamp() <= ASSUME_FRESH_S
+                except (KeyError, ValueError, TypeError):
+                    fresh = False
+            if not (
+                fresh and a and a["state"] == "moving" and a["on_line"] and not c["has_trip"]
+                and not c["error"] and c["lat"] is not None and c["lon"] is not None and a["progress"]
+            ):  # fmt: skip
+                rest.append(m)
+                continue
+            age = c["gps_age_s"]
+            if c.get("gps_time"):
+                try:
+                    age = round(max(0.0, now - datetime.fromisoformat(c["gps_time"]).timestamp()))
+                except ValueError:
+                    pass
+            d["buses"].append(
+                {
+                    "regno": m["regno"], "vehicle_id": m["vehicle_id"], "lat": c["lat"], "lon": c["lon"],
+                    "heading": c["heading"], "gps_time": c.get("gps_time"), "age_s": age, "service": "",
+                    "trip_start": None, "progress": a["progress"], "heading_fits": None, "assumed": True,
+                    "assumed_basis": a["basis"], "checked_at": c["checked_at"],
+                }
+            )  # fmt: skip
+        for d in directions:
+            d["buses"].sort(
+                key=lambda x: (x["progress"] is None, x["progress"]["arc_m"] if x["progress"] else 0, x["regno"])
+            )
+        return rest
+
+    def _watch_list(self, directions: list[dict[str, Any]], missing: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The buses the page's automatic check looks after (same idea as the explorer): the assumed ones first, then
+        the buses seen here most recently. At most MAX_CHECK. `checked_at` lets the page pick who is due."""
+        out = []
+        for d in directions:
+            for b in d["buses"]:
+                if b.get("assumed"):
+                    out.append(
+                        {
+                            "regno": b["regno"],
+                            "vehicle_id": b["vehicle_id"],
+                            "assumed": True,
+                            "checked_at": b["checked_at"],
+                        }
+                    )
+        for m in missing:
+            if m["vehicle_id"]:
+                c = m.get("checked")
+                out.append(
+                    {
+                        "regno": m["regno"],
+                        "vehicle_id": m["vehicle_id"],
+                        "assumed": False,
+                        "checked_at": c["checked_at"] if c else None,
+                    }
+                )
+        return out[:MAX_CHECK]
 
     def _direction_json(self, i: int, d: Direction, shapes: bool, line: bool) -> dict[str, Any]:
         leg = self._leg_of(d)

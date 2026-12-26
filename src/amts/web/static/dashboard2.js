@@ -8,9 +8,9 @@ function showTab(name) {
   $$(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   $$(".pane").forEach((p) => p.classList.toggle("active", p.id === "pane-" + name));
   const fleetMode = name === "fleet";
-  for (const k of ["route", "buses", "pin"]) { if (fleetMode) map.removeLayer(layers[k]); else if (!map.hasLayer(layers[k])) layers[k].addTo(map); }
-  $("#legend").style.display = fleetMode ? "none" : "";
-  if (!fleetMode) layers.fleet.clearLayers();
+  for (const k of ["lines", "route", "buses", "sel", "pin"]) { if (fleetMode) map.removeLayer(layers[k]); else if (!map.hasLayer(layers[k])) layers[k].addTo(map); }
+  if (!fleetMode) fleetSet.clear();
+  updateLegend();
   if (name === "fleet") { F.fit = true; loadFleet(); }
   if (name === "history") loadHistoryDays();
   if (name === "check") loadChecks();
@@ -21,21 +21,27 @@ $$(".tabs button").forEach((b) => b.addEventListener("click", () => { if (active
 const F = { fit: false, age: 600, q: "", sort: "age", rows: [], feed: null, onMap: true, timer: null };
 const fview = $("#fview");
 
+const fleetSet = new MarkerSet(layers.fleet);
 function redrawFleet() {
-  layers.fleet.clearLayers();
-  if (activeTab !== "fleet" || !F.onMap) return;
+  if (activeTab !== "fleet" || !F.onMap) { fleetSet.clear(); return; }
   const pts = F.rows.filter((b) => b.lat != null && b.lon != null).map((b) => [b.lat, b.lon]);
   if (F.fit && pts.length) { map.fitBounds(pts, { padding: [40, 40], maxZoom: 14 }); F.fit = false; }
-  for (const b of F.rows) {
-    if (b.lat == null || b.lon == null) continue;
-    const fresh = b.age_s < 120, mid = b.age_s < 600;
-    const m = L.circleMarker([b.lat, b.lon], {
-      radius: 5, weight: 1.5, color: cssv("--casing"),
-      fillColor: fresh ? cssv("--dirA") : mid ? cssv("--amber") : cssv("--dot-off"), fillOpacity: b.has_trip ? 0.95 : 0.55,
-    }).addTo(layers.fleet);
-    m.bindTooltip(`${esc(b.regno)} \u00B7 ${esc(b.route || b.last_route || "no route")}${b.has_trip ? "" : " (no trip)"} \u00B7 ${fmtAge(b.age_s)} ago`);
-    m.on("click", () => openBus(b.regno));
-  }
+  // blue = AC on a trip, dark = non-AC on a trip, violet = no trip; faded = GPS older than 10 min
+  const style = (b) => {
+    const kind = b.has_trip ? serviceKind(b.regno, b.service) || "unk" : "notrip";
+    const fill = { ac: "--ac", non: "--nonac", unk: "--unk", notrip: "--notrip" }[kind];
+    const old = b.age_s >= 600;
+    return { radius: 6, weight: 1.5, color: cssv("--casing"), fillColor: cssv(fill), fillOpacity: old ? 0.35 : 0.95, opacity: old ? 0.5 : 1, kind, old };
+  };
+  fleetSet.sync(F.rows.filter((b) => b.lat != null && b.lon != null).map((b) => {
+    const st = style(b);
+    S.info.set(b.regno, { born: Date.now() - b.age_s * 1000, note: `${b.route || b.last_route || "no route"}${b.has_trip ? "" : " (no trip)"}` });
+    return {
+      id: b.regno, lat: b.lat, lon: b.lon, sig: `${st.kind}|${st.old}|${document.documentElement.getAttribute("data-theme")}`,
+      make: () => L.circleMarker([b.lat, b.lon], st).on("click", () => openBus(b.regno)).bindTooltip(hoverText(b.regno), { direction: "top", offset: [0, -6] }),
+      update: (m) => m.setStyle(style(b)),
+    };
+  }));
 }
 
 async function loadFleet() {
@@ -68,7 +74,7 @@ function renderFleet() {
   q.addEventListener("change", () => { F.q = q.value.trim(); loadFleet(); });
   out.push(h("div", { class: "row", style: { flexWrap: "wrap", margin: "8px 0 6px" } }, age, sort));
   out.push(h("div", { style: { margin: "0 0 8px" } }, q));
-  out.push(h("label", { class: "chk" }, h("input", { type: "checkbox", checked: F.onMap, onchange: (e) => { F.onMap = e.target.checked; redrawFleet(); } }), "show on the map (red = fresh GPS, amber = under 10 min, grey = older)"));
+  out.push(h("label", { class: "chk" }, h("input", { type: "checkbox", checked: F.onMap, onchange: (e) => { F.onMap = e.target.checked; redrawFleet(); } }), "show on the map (colours are explained in the key on the map)"));
   const rows = F.rows.slice();
   const key = F.sort;
   rows.sort((a, b) => key === "age" ? a.age_s - b.age_s : key === "route" ? String(a.route || a.last_route).localeCompare(String(b.route || b.last_route)) || a.age_s - b.age_s : a.regno.localeCompare(b.regno));

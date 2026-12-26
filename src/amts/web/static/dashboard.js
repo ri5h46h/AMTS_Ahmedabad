@@ -3,14 +3,16 @@
 
 /* ------------------------------------------------------------------ state */
 const S = {
-  route: null,        // {base, data, lines: {route_id: [[lat,lon],...]}, stopsDrawn}
+  route: null,        // {base, data, lines: {route_id: [[lat,lon],...]}}
   bus: null,          // the last /api/bus answer
   view: "route",      // what the Buses tab shows: "route" or "bus"
   selected: "",       // number plate drawn in amber
   refreshS: 30,
-  checking: null,     // {done, total, stop} while "Check these buses" runs
+  checking: null,     // {done, total, stop} while the "Check" button runs
+  auto: { on: true, gap: 20, next: 0, running: false, note: "" },   // automatic check of buses without a trip
+  svc: {},            // number plate prefix -> "ac" | "non", learned from the route answers (for the colour of buses that have no trip)
+  info: new Map(),    // plate -> {born: ms when the GPS fix was made, note}, read by the hover text
   stopRings: new Map(),
-  trailDay: "",
 };
 
 const cssv = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -20,28 +22,76 @@ const map = L.map("map", { zoomControl: true, preferCanvas: false }).setView([23
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" }).addTo(map);
 const layers = {
   rings: L.layerGroup().addTo(map),   // every stop, only when zoomed in
-  route: L.layerGroup().addTo(map),   // route lines and their stops
+  lines: L.layerGroup().addTo(map),   // the two route lines
+  route: L.layerGroup().addTo(map),   // stops of the open route
   fleet: L.layerGroup().addTo(map),   // Fleet tab dots
   trail: L.layerGroup().addTo(map),   // a bus's saved trail
   buses: L.layerGroup().addTo(map),   // buses of the open route
-  pin: L.layerGroup().addTo(map),     // the chosen bus / stop
+  sel: L.layerGroup().addTo(map),     // the chosen bus
+  pin: L.layerGroup().addTo(map),     // the chosen stop
 };
 let routeStopMarkers = [];
 
-function plateShort(r) { return String(r || "").replace(/^[A-Z]{2,4}-?/, "") || r; }
+/* ----- markers that glide to their new place instead of jumping ----- */
+const GLIDE_MS = 1500;
+function glide(entry, lat, lon) {
+  const m = entry.m, from = m.getLatLng();
+  if (Math.abs(from.lat - lat) < 1e-7 && Math.abs(from.lng - lon) < 1e-7) return;
+  if (entry.raf) cancelAnimationFrame(entry.raf);
+  if (document.hidden || map.distance(from, [lat, lon]) > 4000) { m.setLatLng([lat, lon]); return; }   // a far jump is a new fix, not a drive
+  const t0 = performance.now(), a = [from.lat, from.lng];
+  const step = (t) => {
+    const k = Math.min(1, (t - t0) / GLIDE_MS), e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+    m.setLatLng([a[0] + (lat - a[0]) * e, a[1] + (lon - a[1]) * e]);
+    entry.raf = k < 1 ? requestAnimationFrame(step) : 0;
+  };
+  entry.raf = requestAnimationFrame(step);
+}
 
-function busIcon(label, { dir = null, sel = false, notrip = false, old = false, away = false, heading = null, question = false } = {}) {
-  const arrow = heading !== null && heading !== undefined && !question
-    ? `<span class="arr" style="transform:rotate(${Math.round(heading)}deg)">\u25B2</span>` : question ? '<span class="arr">?</span>' : "";
-  return L.divIcon({
-    className: `busmark${dir !== null ? " d" + dir : ""}${sel ? " sel" : ""}${notrip ? " notrip" : ""}${old ? " old" : ""}${away ? " away" : ""}`,
-    html: `${arrow}${esc(label)}`, iconSize: null,
-  });
+class MarkerSet {
+  constructor(layer) { this.layer = layer; this.items = new Map(); }
+  /* list: [{id, lat, lon, sig, make(), update(marker)}] -> new ones appear, old ones glide, missing ones go */
+  sync(list) {
+    const keep = new Set();
+    for (const it of list) {
+      keep.add(it.id);
+      const cur = this.items.get(it.id);
+      if (!cur) { const m = it.make().addTo(this.layer); this.items.set(it.id, { m, sig: it.sig, raf: 0 }); continue; }
+      if (cur.sig !== it.sig) { it.update(cur.m); cur.sig = it.sig; }
+      glide(cur, it.lat, it.lon);
+    }
+    for (const [id, cur] of this.items) if (!keep.has(id)) { if (cur.raf) cancelAnimationFrame(cur.raf); this.layer.removeLayer(cur.m); this.items.delete(id); }
+  }
+  clear() { for (const cur of this.items.values()) if (cur.raf) cancelAnimationFrame(cur.raf); this.layer.clearLayers(); this.items.clear(); }
+}
+const busSet = new MarkerSet(layers.buses);
+const selSet = new MarkerSet(layers.sel);
+
+/* ----- what kind of bubble a bus gets ----- */
+const prefixOf = (r) => String(r || "").split("-")[0].toUpperCase();
+function learnService(regno, svc) {
+  const t = String(svc || "");
+  if (!t) return;
+  S.svc[prefixOf(regno)] = /non/i.test(t) ? "non" : /ac/i.test(t) ? "ac" : S.svc[prefixOf(regno)];
+}
+function serviceKind(regno, svc) { learnService(regno, svc); return S.svc[prefixOf(regno)] || ""; }
+
+/* blue = AC bus, dark = non-AC bus, violet = a bus that has no trip (assumed or only seen here before) */
+function busIcon(label, { dir = null, kind = "", sel = false, notrip = false, old = false, away = false, heading = null, mark = "" } = {}) {
+  const arrow = heading !== null && heading !== undefined && !mark ? `<span class="arr" style="transform:rotate(${Math.round(heading)}deg)">\u25B2</span>` : mark ? `<span class="arr">${mark}</span>` : "";
+  const dot = dir !== null ? `<i class="dd dd${dir}"></i>` : "";
+  const cls = `busmark ${notrip ? "k-notrip" : kind ? "k-" + kind : "k-unk"}${sel ? " sel" : ""}${old ? " old" : ""}${away ? " away" : ""}`;
+  return L.divIcon({ className: cls, html: `<span class="bm">${dot}${arrow}${esc(label)}</span>`, iconSize: [0, 0] });
+}
+
+function hoverText(regno) {
+  const i = S.info.get(regno);
+  return () => `<b>${esc(regno)}</b>${i && i.born ? `<br>GPS ${esc(fmtAge((Date.now() - i.born) / 1000))} ago` : ""}${i && i.note ? `<br>${esc(i.note)}` : ""}`;
 }
 
 function dirColor(i) { return cssv(i === 0 ? "--dirA" : "--dirB"); }
 
-function clearRoute() { layers.route.clearLayers(); layers.buses.clearLayers(); routeStopMarkers = []; updateLegend(); }
+function clearRoute() { layers.route.clearLayers(); layers.lines.clearLayers(); busSet.clear(); routeStopMarkers = []; updateLegend(); }
 
 function updateStopLabels() {
   const big = map.getZoom() >= 16;
@@ -51,24 +101,60 @@ function updateStopLabels() {
   }
 }
 
-/* Draw the open route: lines, stops, buses. Keeps the lines it already has when the answer comes without them. */
+/* the two directions run on the same road: each line is moved a few pixels to the left of its own travel direction
+   (buses drive on the left), so both stay visible at the same thickness */
+function offsetLine(latlngs, px) {
+  const z = map.getZoom();
+  const P = latlngs.map((p) => map.project(L.latLng(p[0], p[1]), z));
+  const out = [];
+  let last = null;
+  for (let i = 0; i < P.length; i++) {
+    const a = P[Math.max(0, i - 1)], b = P[Math.min(P.length - 1, i + 1)];
+    let vx = b.x - a.x, vy = b.y - a.y;
+    const len = Math.hypot(vx, vy);
+    if (len < 1e-6) continue;
+    vx /= len; vy /= len;
+    const q = L.point(P[i].x + vy * px, P[i].y - vx * px);   // "left of travel" on a screen where y points down
+    if (last && Math.hypot(q.x - last.x, q.y - last.y) < 1.2) continue;
+    last = q;
+    out.push(map.unproject(q, z));
+  }
+  return out;
+}
+
+function drawLines() {
+  layers.lines.clearLayers();
+  const R = S.route;
+  if (!R) return;
+  const off = map.getZoom() >= 13 ? 3.4 : 1.8;
+  const made = [];
+  R.data.directions.forEach((d, i) => {
+    const color = dirColor(i), line = R.lines[d.route_id];
+    if (line && line.length > 1) {
+      const pts = offsetLine(line, off);
+      const casing = L.polyline(pts, { color: cssv("--casing"), weight: 7, opacity: 0.85, interactive: false }).addTo(layers.lines);
+      const main = L.polyline(pts, { color, weight: 4, opacity: 0.95, interactive: false }).addTo(layers.lines);
+      made.push(casing, main);
+    } else {
+      // no usable route line for this direction: a thin dotted line through its stops, so there is still something to see
+      const stopPts = d.stops.filter((s) => s.lat != null && s.lon != null).map((s) => [s.lat, s.lon]);
+      if (stopPts.length > 1) made.push(L.polyline(stopPts, { color, weight: 3, opacity: 0.8, dashArray: "2 7", interactive: false }).addTo(layers.lines));
+    }
+  });
+  for (let k = made.length - 1; k >= 0; k--) made[k].bringToBack();
+}
+
+/* Draw the open route: lines, stops, buses. */
 function drawRoute(opts = {}) {
   const R = S.route;
-  layers.route.clearLayers(); layers.buses.clearLayers(); routeStopMarkers = [];
-  if (!R) { updateLegend(); return; }
+  layers.route.clearLayers(); routeStopMarkers = [];
+  if (!R) { layers.lines.clearLayers(); busSet.clear(); updateLegend(); return; }
   const bounds = [];
   R.data.directions.forEach((d, i) => {
     const color = dirColor(i);
     const line = R.lines[d.route_id];
     const stopPts = d.stops.filter((s) => s.lat != null && s.lon != null).map((s) => [s.lat, s.lon]);
-    if (line && line.length > 1) {
-      L.polyline(line, { color: cssv("--casing"), weight: i === 0 ? 9 : 6, opacity: 0.85, interactive: false }).addTo(layers.route);
-      L.polyline(line, { color, weight: i === 0 ? 6 : 3, opacity: 0.95, interactive: false }).addTo(layers.route);
-      bounds.push(...line);
-    } else if (stopPts.length > 1) {
-      L.polyline(stopPts, { color, weight: 2.5, opacity: 0.7, dashArray: "5 6", interactive: false }).addTo(layers.route);
-      bounds.push(...stopPts);
-    }
+    bounds.push(...(line && line.length > 1 ? line : stopPts));
     d.stops.forEach((s, k) => {
       if (s.lat == null || s.lon == null) return;
       const end = k === 0 || k === d.stops.length - 1;
@@ -80,48 +166,64 @@ function drawRoute(opts = {}) {
     });
   });
   updateStopLabels();
+  drawLines();
   drawBuses();
   updateLegend();
   if (opts.fit && bounds.length) map.fitBounds(bounds, { padding: [30, 30], maxZoom: 15 });
 }
 
 function drawBuses() {
-  layers.buses.clearLayers();
   const R = S.route;
-  if (!R) return;
+  if (!R) { busSet.clear(); return; }
   const pinned = S.view === "bus" && S.bus && S.bus.spot ? S.bus.regno : "";
-  const put = (lat, lon, label, o, regno) => {
+  const list = [];
+  const add = (regno, lat, lon, ageS, o, note) => {
     if (lat == null || lon == null || regno === pinned) return;
-    const m = L.marker([lat, lon], { icon: busIcon(label, o), zIndexOffset: o.sel ? 1000 : 0 }).addTo(layers.buses);
-    m.on("click", () => openBus(regno));
-    m.bindTooltip(esc(regno), { direction: "top", offset: [0, -8] });
+    S.info.set(regno, { born: ageS == null ? 0 : Date.now() - ageS * 1000, note });
+    const sig = [o.kind, o.dir, o.sel, o.notrip, o.old, o.away, o.mark, o.heading == null ? "" : Math.round(o.heading / 10)].join("|");
+    list.push({
+      id: regno, lat, lon, sig,
+      make: () => L.marker([lat, lon], { icon: busIcon(regno, o), zIndexOffset: o.sel ? 1000 : 0 }).on("click", () => openBus(regno)).bindTooltip(hoverText(regno), { direction: "top", offset: [0, -12] }),
+      update: (m) => m.setIcon(busIcon(regno, o)),
+    });
   };
   R.data.directions.forEach((d, di) => {
     for (const b of d.buses) {
-      const old = (b.age_s ?? 0) > 600;
-      put(b.lat, b.lon, plateShort(b.regno), { dir: di, sel: b.regno === S.selected, old, heading: b.heading, away: b.progress && !b.progress.on_route }, b.regno);
+      add(b.regno, b.lat, b.lon, b.age_s, {
+        dir: di, kind: b.assumed ? "" : serviceKind(b.regno, b.service), notrip: !!b.assumed, mark: b.assumed ? "\u2248" : "", sel: b.regno === S.selected,
+        old: (b.age_s ?? 0) > 600, heading: b.heading, away: !!(b.progress && !b.progress.on_route),
+      }, b.assumed ? "assumed on this route (no trip at AMC)" : "");
     }
   });
   for (const m of R.data.missing) {
-    const sp = m.checked && m.checked.lat != null ? { lat: m.checked.lat, lon: m.checked.lon } : m.spot;
+    const sp = m.checked && m.checked.lat != null ? { lat: m.checked.lat, lon: m.checked.lon, age_s: m.checked.gps_age_s } : m.spot;
     if (!sp) continue;
-    put(sp.lat, sp.lon, plateShort(m.regno), { sel: m.regno === S.selected, notrip: true, old: (m.spot && m.spot.age_s > 600) || false, question: true }, m.regno);
+    add(m.regno, sp.lat, sp.lon, sp.age_s, { notrip: true, mark: "?", sel: m.regno === S.selected, old: (sp.age_s ?? 0) > 600 }, "seen on this route before, no trip now");
   }
+  busSet.sync(list);
 }
 
 function updateLegend() {
   const lg = $("#legend");
+  const fleetTab = typeof activeTab !== "undefined" && activeTab === "fleet";
+  const dot = (c) => `<i style="display:inline-block;width:11px;height:11px;border-radius:50%;background:${c};vertical-align:middle;margin-right:4px"></i>`;
+  if (fleetTab) {
+    lg.hidden = false;
+    lg.innerHTML = `${dot(cssv("--ac"))}AC bus on a trip &nbsp; ${dot(cssv("--nonac"))}non-AC on a trip &nbsp; ${dot(cssv("--unk"))}on a trip, service not known<br>${dot(cssv("--notrip"))}no trip (parked, between trips, or not on a route) &nbsp; faded = GPS older than 10 min`;
+    return;
+  }
   const R = S.route;
   if (!R || !R.data.directions.length) { lg.hidden = true; return; }
   lg.hidden = false;
   const sw = (c) => `<i style="display:inline-block;width:18px;height:4px;border-radius:2px;background:${c};vertical-align:middle;margin-right:4px"></i>`;
-  lg.innerHTML = `${sw(cssv("--dirA"))}${esc(R.data.directions[0].to || "direction 1")}` +
-    (R.data.directions[1] ? ` &nbsp; ${sw(cssv("--dirB"))}${esc(R.data.directions[1].to || "direction 2")}` : "") +
-    `<br>solid tag = bus listed on the route &middot; dashed tag with ? = bus seen here before but not listed now &middot; yellow = chosen`;
+  const dd = R.data.directions;
+  lg.innerHTML = `${sw(cssv("--dirA"))}${esc(dd[0].to || "direction 1")}` + (dd[1] ? ` &nbsp; ${sw(cssv("--dirB"))}${esc(dd[1].to || "direction 2")}` : "") +
+    `<br>${dot(cssv("--ac"))}AC bus &nbsp; ${dot(cssv("--nonac"))}non-AC &nbsp; ${dot(cssv("--notrip"))}no trip: \u2248 assumed on this route, ? seen here before` +
+    (dd.some((d) => !d.leg.ok) ? `<br>dotted line = AMC gave no usable line for that direction, drawn through its stops` : "");
 }
 
-window.onThemeChange = () => { drawRoute(); if (typeof redrawFleet === "function") redrawFleet(); };
-map.on("zoomend", updateStopLabels);
+window.onThemeChange = () => { drawRoute(); if (typeof redrawFleet === "function") redrawFleet(); updateLegend(); };
+map.on("zoomend", () => { updateStopLabels(); drawLines(); });
 
 /* every stop of the city, but only when zoomed in close */
 let ringTimer = null;
@@ -164,7 +266,7 @@ autocomplete($("#vsearch"), {
 async function openRoute(base, { fit = true } = {}) {
   S.view = "route"; S.selected = ""; S.bus = null;
   $("#tab-buses").click();
-  layers.pin.clearLayers(); layers.trail.clearLayers();
+  selSet.clear(); layers.pin.clearLayers(); layers.trail.clearLayers();
   if (!S.route || S.route.base !== base) { S.route = null; clearRoute(); busy(`Asking AMC about route ${base} ...`); }
   try {
     // 1) a quick answer without the route line, 2) the same with progress and the line (the first time it needs extra requests)
@@ -177,12 +279,15 @@ async function openRoute(base, { fit = true } = {}) {
   } catch (e) { if (!S.route) fail(e); else toastNote(e.message); }
 }
 
-async function loadRouteFull(base, fit) {
-  const need = !S.route || !S.route.data.directions.every((d) => S.route.lines[d.route_id]);
-  const data = await api("/api/route", { params: { route: base, shapes: 1, line: need ? 1 : 0, max_age_s: 10 } });
+async function loadRouteFull(base, fit, maxAge = 10) {
+  const need = !S.route || !S.route.data.directions.every((d) => S.route.lines[d.route_id] || !d.leg.ok);
+  const data = await api("/api/route", { params: { route: base, shapes: 1, line: need ? 1 : 0, max_age_s: maxAge } });
   if (S.route && S.route.base !== base) return;
   const lines = S.route ? S.route.lines : {};
-  for (const d of data.directions) if (d.line) lines[d.route_id] = d.line;
+  for (const d of data.directions) {
+    if (d.line) lines[d.route_id] = d.line;
+    for (const b of d.buses) learnService(b.regno, b.service);
+  }
   S.route = { base, data, lines };
   if (S.view === "route") renderRoute();
   drawRoute({ fit });
@@ -209,8 +314,8 @@ function renderRoute() {
   const R = S.route;
   if (!R) return;
   const d = R.data;
-  const srcChip = d.source === "collector" ? h("span", { class: "chip brand", "data-tip": "This answer came from the collector, so no extra request was sent" }, `collector, ${fmtAge(d.age_s)} ago`)
-    : h("span", { class: "chip", "data-tip": "Asked the AMC server" }, `asked ${fmtAge(d.age_s)} ago`);
+  const srcChip = d.source === "collector" ? liveChip(d.age_s, "collector, ", " ago", "chip brand", "This answer came from the collector, so no extra request was sent")
+    : liveChip(d.age_s, "asked ", " ago", "chip", "Asked the AMC server");
   const out = [h("div", { class: "head" },
     h("span", { class: "t" }, `Route ${d.route}`), srcChip,
     h("span", { class: "x row" },
@@ -218,27 +323,74 @@ function renderRoute() {
       h("button", { class: "btn sm", onclick: closeRoute, "data-tip": "Close this route" }, "\u2715")))];
   if (d.empty) out.push(h("div", { class: "infobox" }, "AMC lists no buses and no stops for this route right now (the server answers \"Data not found\"). The route may not be running at this hour."));
   d.directions.forEach((dir, i) => {
+    const assumedN = dir.buses.filter((b) => b.assumed).length;
     out.push(h("div", { class: "dirh" }, h("i", { style: { background: dirColor(i) } }), `to ${dir.to || "?"}`,
-      h("span", { class: "c" }, `${dir.buses.length} bus${dir.buses.length === 1 ? "" : "es"} \u00B7 ${dir.stop_count} stops${dir.leg.length_m ? " \u00B7 " + (dir.leg.length_m / 1000).toFixed(1) + " km" : ""}`)));
-    if (!dir.leg.ok && dir.leg.note) out.push(h("div", { class: "hint" }, `No progress along the line for this direction: ${dir.leg.note}`));
+      h("span", { class: "c" }, `${dir.buses.length} bus${dir.buses.length === 1 ? "" : "es"}${assumedN ? ` (${assumedN} assumed)` : ""} \u00B7 ${dir.stop_count} stops${dir.leg.length_m ? " \u00B7 " + (dir.leg.length_m / 1000).toFixed(1) + " km" : ""}`)));
+    if (!dir.leg.ok) out.push(h("div", { class: "hint" }, `No usable line for this direction${dir.leg.note ? ": " + dir.leg.note : ""}. It is drawn dotted through its stops and buses have no progress figure.`));
     if (!dir.buses.length) out.push(h("div", { class: "msg" }, "No bus listed in this direction."));
     for (const b of dir.buses) {
       const p = b.progress;
       out.push(h("div", { class: "brow" + (b.regno === S.selected ? " sel" : ""), onclick: () => openBus(b.regno) },
-        h("div", {}, h("span", { class: "v" }, b.regno), " ", b.service ? h("span", { class: "dim" }, b.service) : null),
+        h("div", {}, h("span", { class: "v" }, b.regno), " ", b.service ? h("span", { class: "dim" }, b.service) : null,
+          b.assumed ? h("span", { class: "chip assumed", "data-tip": `AMC gives this bus no trip. Our code worked out from its GPS points that it is moving along this route towards ${dir.to || "the end"} (${b.assumed_basis || "movement along the line"}). This is an assumption, not AMC data.` }, "assumed") : null),
         h("div", { class: "e" }, p ? `${Math.round(p.pct)} %` : "", " ", ageChip(b.age_s)),
         h("div", { class: "m", style: { gridColumn: "1 / -1" } }, nextText(b) || "no position on the line"),
-        p ? h("div", { class: "pbar" + (i ? " b" : "") }, h("i", { style: { width: Math.max(2, Math.min(100, p.pct)) + "%" } })) : null));
+        p ? h("div", { class: "pbar" + (i ? " b" : "") + (b.assumed ? " assumed" : "") }, h("i", { style: { width: Math.max(2, Math.min(100, p.pct)) + "%" } })) : null));
     }
   });
-  out.push(missingSection(d));
+  out.push(autoBox(d), missingSection(d));
   bview.replaceChildren(...out);
 }
 
 function closeRoute() {
-  S.route = null; S.selected = ""; S.centered = ""; S.view = "route"; clearRoute(); layers.pin.clearLayers();
+  S.route = null; S.selected = ""; S.centered = ""; S.view = "route"; clearRoute(); selSet.clear(); layers.pin.clearLayers();
   bview.replaceChildren(h("p", { class: "hint" }, "Choose a route or a bus number above. A route shows both directions with every stop and where each bus is along the line."));
 }
+
+/* ----- buses without a trip: checked automatically, one at a time (the same idea as the explorer) ----- */
+function autoBox(d) {
+  if (!d.watch || !d.watch.length) return h("span");
+  const A = S.auto;
+  const box = h("div", { class: "autobox" });
+  const gapBox = h("span", { class: "stepper" });
+  const on = h("input", { type: "checkbox", checked: A.on, onchange: (e) => { A.on = e.target.checked; A.next = Date.now() + A.gap * 1000; A.note = A.on ? "" : "automatic check is off"; setAutoNote(); } });
+  box.append(h("label", { class: "chk", "data-tip": "Asks AMC about ONE bus that is on this route's list of known buses but not in the live list, every few seconds. A bus found moving along the line moves up into the direction list, marked assumed." }, on, "check the other buses automatically"), " ", gapBox, h("div", { id: "autonote", class: "hint", style: { margin: "4px 0 0" } }, A.note));
+  stepper(gapBox, { value: A.gap, min: 10, max: 120, step: 5, fmt: (v) => `every ${v} s`, onChange: (v) => { A.gap = v; A.next = Date.now() + v * 1000; } });
+  return box;
+}
+function setAutoNote() { const n = $("#autonote"); if (n) n.textContent = S.auto.note; }
+
+function pickDue(d) {
+  const now = Date.now();
+  let best = null;
+  for (const w of d.watch) {
+    const t = w.checked_at ? Date.parse(w.checked_at) : 0;
+    if (t && now - t < (w.assumed ? 60000 : 120000)) continue;   // checked lately: assumed buses are looked at again after 1 min, the others after 2 min
+    const score = (w.assumed ? 0 : 1e15) + t;                     // assumed buses first, then whoever was checked longest ago
+    if (!best || score < best.score) best = { w, score };
+  }
+  return best && best.w;
+}
+
+async function runCheck(route, regno) {
+  const r = await api("/api/route/check", { method: "POST", params: { route, regno } });
+  await loadRouteFull(route, false, 300);   // the route answer is kept for a while: this only re-sorts, it asks nobody
+  return r;
+}
+
+setInterval(async () => {
+  const A = S.auto;
+  if (!A.on || A.running || document.hidden || S.checking || Date.now() < A.next) return;
+  if (S.view !== "route" || !S.route || !$("#pane-buses").classList.contains("active")) return;
+  const base = S.route.base, w = pickDue(S.route.data);
+  if (!w) { A.next = Date.now() + 3000; return; }
+  A.running = true; A.note = `checking ${w.regno} ...`; setAutoNote();
+  try {
+    const r = await runCheck(base, w.regno);
+    A.note = r.error ? `${w.regno}: ${r.error}` : `checked ${w.regno}: ${r.assessment ? r.assessment.state : r.has_trip ? "has a trip" : "no trip"}`;
+  } catch (e) { A.note = `check of ${w.regno} failed: ${e.message}`; }
+  finally { A.running = false; A.next = Date.now() + A.gap * 1000; setAutoNote(); }
+}, 1000);
 
 /* ----- buses seen on this route before, not listed now ----- */
 function missingSection(d) {
@@ -247,12 +399,12 @@ function missingSection(d) {
   if (!total) return box;
   const shown = d.missing;
   box.appendChild(h("div", { class: "sec" }, "Seen on this route before, not listed now", h("span", { class: "n" }, String(total))));
-  box.appendChild(h("p", { class: "hint", style: { marginTop: 0 } }, "These buses were on this route earlier (saved in the registry). The route list does not show them now: they may be parked, running without a trip, or on another route."));
+  box.appendChild(h("p", { class: "hint", style: { marginTop: 0 } }, "These buses were on this route earlier (saved in the registry) and have no trip now. A bus found moving along the line moves up into its direction list. These stay here: buses moving away from the line, parked buses, and buses waiting at a route end for their next trip."));
   const ck = S.checking;
-  const checkable = shown.filter((m) => !m.checked && m.vehicle_id).slice(0, d.check_limit);
+  const checkable = d.watch.filter((w) => !w.checked_at);
   box.appendChild(h("div", { class: "row", style: { margin: "6px 0 8px" } },
     ck ? h("button", { class: "btn sm", onclick: () => { ck.stop = true; } }, `Stop checking (${ck.done}/${ck.total})`)
-      : h("button", { class: "btn primary sm", disabled: !checkable.length, onclick: () => checkAll(d.route), "data-tip": "Asks AMC about these buses one at a time, at least 2 s apart" }, `Check ${checkable.length} bus${checkable.length === 1 ? "" : "es"}`),
+      : h("button", { class: "btn primary sm", disabled: !checkable.length, onclick: () => checkAll(d.route), "data-tip": "Asks AMC about the buses never checked yet, one at a time, at least 2 s apart" }, `Check ${checkable.length} now`),
     total > shown.length ? h("span", { class: "dim" }, `showing the newest ${shown.length}`) : null));
   for (const m of shown) box.appendChild(missingRow(d.route, m));
   return box;
@@ -280,17 +432,14 @@ function missingRow(route, m) {
 async function checkAll(route) {
   const d = S.route && S.route.data;
   if (!d || d.route !== route) return;
-  const todo = d.missing.filter((m) => !m.checked && m.vehicle_id).slice(0, d.check_limit);
+  const todo = d.watch.filter((w) => !w.checked_at);
   S.checking = { done: 0, total: todo.length, stop: false };
   renderRoute();
-  for (const m of todo) {
+  for (const w of todo) {
     if (S.checking.stop || !S.route || S.route.base !== route) break;
-    try {
-      m.checked = await api("/api/route/check", { method: "POST", params: { route, regno: m.regno } });
-    } catch (e) { m.checked = { error: e.message, regno: m.regno }; }
+    try { await runCheck(route, w.regno); } catch (e) { S.auto.note = `check of ${w.regno} failed: ${e.message}`; }
     S.checking.done += 1;
     if (S.view === "route") renderRoute();
-    drawBuses();
   }
   S.checking = null;
   if (S.view === "route") renderRoute();
@@ -322,12 +471,16 @@ async function openBus(regno, { fromSearch = false, quiet = false } = {}) {
 }
 
 function drawPin(center) {
-  layers.pin.clearLayers();
   const b = S.bus;
-  if (!b || !b.spot) return;
-  const sp = b.spot;
-  const m = L.marker([sp.lat, sp.lon], { icon: busIcon(plateShort(b.regno), { sel: true, notrip: !(b.trip && b.trip.has_trip), heading: b.trip && b.trip.heading }), zIndexOffset: 2000 }).addTo(layers.pin);
-  m.bindTooltip(`${esc(b.regno)}<br>${esc(sp.source)}${sp.age_s != null ? ", " + fmtAge(sp.age_s) + " ago" : ""}`, { direction: "top", offset: [0, -10] });
+  if (!b || !b.spot) { selSet.clear(); return; }
+  const sp = b.spot, hasTrip = !!(b.trip && b.trip.has_trip);
+  S.info.set(b.regno, { born: sp.age_s == null ? 0 : Date.now() - sp.age_s * 1000, note: sp.source });
+  const o = { sel: true, notrip: !hasTrip, kind: serviceKind(b.regno, b.trip && b.trip.service), heading: b.trip && b.trip.heading, old: (sp.age_s ?? 0) > 600 };
+  selSet.sync([{
+    id: b.regno, lat: sp.lat, lon: sp.lon, sig: [o.notrip, o.kind, o.old, o.heading == null ? "" : Math.round(o.heading / 10)].join("|"),
+    make: () => L.marker([sp.lat, sp.lon], { icon: busIcon(b.regno, o), zIndexOffset: 2000 }).bindTooltip(hoverText(b.regno), { direction: "top", offset: [0, -12] }),
+    update: (m) => m.setIcon(busIcon(b.regno, o)),
+  }]);
   if (center) map.setView([sp.lat, sp.lon], Math.max(map.getZoom(), 15));
 }
 
@@ -345,9 +498,9 @@ function renderBus() {
     h("span", { class: "t mono" }, b.regno),
     t ? h("span", { class: "chip " + (t.has_trip ? "ok" : "warn") }, t.has_trip ? "has a trip" : "no active trip") : null,
     h("span", { class: "x row" },
-      S.route ? h("button", { class: "btn sm", onclick: () => { S.view = "route"; S.selected = ""; layers.pin.clearLayers(); renderRoute(); drawRoute(); }, "data-tip": "Back to the route list" }, `\u2190 ${S.route.base}`) : null,
+      S.route ? h("button", { class: "btn sm", onclick: () => { S.view = "route"; S.selected = ""; S.centered = ""; selSet.clear(); renderRoute(); drawRoute(); }, "data-tip": "Back to the route list" }, `\u2190 ${S.route.base}`) : null,
       h("button", { class: "btn sm", onclick: () => openBus(b.regno, { quiet: true }), "data-tip": "Ask again now" }, "Refresh"),
-      h("button", { class: "btn sm", onclick: () => { S.selected = ""; S.bus = null; S.centered = ""; layers.pin.clearLayers(); if (S.route) { S.view = "route"; renderRoute(); drawRoute(); } else closeRoute(); }, "data-tip": "Close" }, "\u2715")))];
+      h("button", { class: "btn sm", onclick: () => { S.selected = ""; S.bus = null; S.centered = ""; selSet.clear(); if (S.route) { S.view = "route"; renderRoute(); drawRoute(); } else closeRoute(); }, "data-tip": "Close" }, "\u2715")))];
   if (b.problem) out.push(h("div", { class: "badbox" }, "Problem asking AMC: ", b.problem));
 
   if (t) {

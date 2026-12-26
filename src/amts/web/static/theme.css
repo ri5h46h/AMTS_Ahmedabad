@@ -22,6 +22,7 @@
   --bad: #8e1b1b; --badtint: #fdeeee; --badline: #e8b4b4;
   --blue: #2b5f9e;
 
+  --ac: #1f62d6; --nonac: #3b2f2e; --notrip: #7a4fb8; --unk: #6d7685;   /* bus bubbles: AC, non-AC, no trip */
   --dirA: #c0262c;           /* first direction of a route */
   --dirB: #2b5f9e;           /* second direction */
   --sel: #f2b01e;            /* the chosen bus */
@@ -42,6 +43,7 @@
   --ok: #3aa874; --otint: #14291f; --oline: #2d6a4c; --oink: #86d9b0;
   --bad: #ff8d8d; --badtint: #341a1a; --badline: #7a3a3a;
   --blue: #6ea5e8;
+  --ac: #3b7be8; --nonac: #6b5d5c; --notrip: #9a74dc; --unk: #8a93a3;
   --dirA: #ef5a62; --dirB: #6ea5e8; --sel: #f2b01e; --on-sel: #241c1b;
   --bar: #3a2f30; --mapbg: #1d1718; --focus: #8a4548; --disabled: #5a4a4b; --dot-off: #76696a;
   --tipbg: #3a2e2f; --tipfg: #f2e9e7; --tipline: #4a3c3d;
@@ -191,14 +193,22 @@ table.t td.r, table.t th.r { text-align: right; }
 .state.gps-silent, .state.elsewhere, .state.no-gps { color: var(--aink); background: var(--atint); border-color: var(--aline); }
 
 /* ---------- map markers ---------- */
-.busmark { background: var(--tipbg); color: var(--tipfg); font-size: 11px; font-weight: 650; padding: 1px 5px; border-radius: 3px; border: 1px solid var(--busline); white-space: nowrap; width: auto !important; height: auto !important; transform: translate(-50%, -50%); box-shadow: 0 1px 3px rgba(0,0,0,.35); cursor: pointer; }
-.busmark .arr { display: inline-block; font-size: 9px; margin-right: 3px; }
-.busmark.notrip { background: var(--surface); color: var(--ink); border: 1.5px dashed var(--amber); }
-.busmark.old { opacity: .55; }
-.busmark.away { border-color: var(--bad); color: var(--bad); }
-.busmark.d0 { border-left: 4px solid var(--dirA); }
-.busmark.d1 { border-left: 4px solid var(--dirB); }
-.busmark.sel { background: var(--sel); color: var(--on-sel); border: 2px solid var(--casing); box-shadow: 0 0 0 2px var(--on-sel), 0 2px 8px rgba(0,0,0,.4); font-size: 12px; padding: 2px 7px; z-index: 900 !important; }
+/* a bus on the map: the plate in a coloured bubble. blue = AC, dark = non-AC, violet = no trip. The small dot is the direction. */
+.busmark { width: 0 !important; height: 0 !important; overflow: visible; }
+.busmark .bm { position: absolute; left: 0; top: 0; transform: translate(-50%, -50%); display: inline-flex; align-items: center; gap: 3px; white-space: nowrap;
+  font-size: 11px; font-weight: 650; line-height: 1.25; padding: 1px 6px 1px 5px; border-radius: 999px; color: #fff; background: var(--unk);
+  border: 1.5px solid var(--busline); box-shadow: 0 1px 4px rgba(0,0,0,.4); cursor: pointer; font-variant-numeric: tabular-nums; }
+.busmark.k-ac .bm { background: var(--ac); }
+.busmark.k-non .bm { background: var(--nonac); }
+.busmark.k-notrip .bm { background: var(--notrip); border-style: dashed; }
+.busmark .arr { display: inline-block; font-size: 8px; }
+.busmark .dd { display: inline-block; width: 7px; height: 7px; border-radius: 50%; border: 1px solid #fff; flex: none; }
+.busmark .dd0 { background: var(--dirA); }
+.busmark .dd1 { background: var(--dirB); }
+.busmark.old .bm { opacity: .6; }
+.busmark.away .bm { outline: 2px solid var(--bad); outline-offset: 1px; }
+.busmark.sel .bm { background: var(--sel); color: var(--on-sel); border-color: var(--on-sel); border-width: 2px; font-size: 12px; padding: 2px 8px 2px 6px; box-shadow: 0 0 0 2px var(--casing), 0 2px 8px rgba(0,0,0,.5); }
+.busmark.sel { z-index: 900 !important; }
 .stoplbl { background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 3px; font-size: 11px; padding: 0 4px; box-shadow: none; }
 .stoplbl::before { display: none; }
 .endlbl { font-weight: 650; }
@@ -259,3 +269,11 @@ label.chk { display: inline-flex; align-items: center; gap: 7px; font-size: 13px
 .hchart div { flex: 1; background: var(--brand); border-radius: 2px 2px 0 0; min-height: 1px; position: relative; }
 .hchart div.zero { background: var(--bar); }
 .haxis { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+/* ---------- later additions ---------- */
+#bview { margin-top: 16px; }
+.chip.assumed { border-style: dashed; color: var(--notrip); background: transparent; border-color: var(--notrip); margin-left: 6px; cursor: help; }
+.pbar.assumed i { background: repeating-linear-gradient(90deg, var(--notrip) 0 6px, transparent 6px 9px); }
+.autobox { margin-top: 14px; padding: 8px 10px; border: 1px solid var(--line); background: var(--card); border-radius: 6px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.autobox > .hint { flex-basis: 100%; }
+button.btn.primary:disabled { background: var(--bar); border-color: var(--line); color: var(--disabled); }

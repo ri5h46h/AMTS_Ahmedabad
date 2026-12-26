@@ -74,10 +74,26 @@ function fmtMB(mb) {
 }
 /* GPS age -> "fresh" (under 2 min), "mid" (under 10 min) or "old" */
 function ageClass(s) { return s === null || s === undefined ? "old" : s < 120 ? "fresh" : s < 600 ? "mid" : "old"; }
-function ageChip(s) {
-  const c = ageClass(s);
-  return h("span", { class: "chip " + (c === "fresh" ? "ok" : c === "mid" ? "warn" : ""), "data-tip": "How old the bus's last GPS fix is" }, fmtAge(s));
+const AGE_CLS = { fresh: "chip ok", mid: "chip warn", old: "chip" };
+
+/* A chip that counts up by itself every second ("asked 12 s ago"): it remembers when the thing happened (data-born) */
+function liveChip(ageS, pre, post, cls, tip) {
+  const el = h("span", { class: cls, "data-tip": tip || "", "data-born": Date.now() - (ageS || 0) * 1000, "data-pre": pre, "data-post": post }, `${pre}${fmtAge(ageS || 0)}${post}`);
+  return el;
 }
+function ageChip(s) {
+  const el = h("span", { class: AGE_CLS[ageClass(s)], "data-tip": "How old the bus's last GPS fix is", "data-born": s === null || s === undefined ? "" : Date.now() - s * 1000, "data-gps": "1" }, fmtAge(s));
+  return el;
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const el of document.querySelectorAll("[data-born]")) {
+    if (!el.dataset.born) continue;
+    const s = (now - Number(el.dataset.born)) / 1000;
+    el.textContent = `${el.dataset.pre || ""}${fmtAge(s)}${el.dataset.post || ""}`;
+    if (el.dataset.gps) el.className = AGE_CLS[ageClass(s)];
+  }
+}, 1000);
 
 /* ---------- theme switch (system / light / dark) ---------- */
 const ICONS = {

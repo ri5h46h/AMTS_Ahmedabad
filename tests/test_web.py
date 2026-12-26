@@ -434,3 +434,41 @@ def test_the_pages_start_with_the_collector_off_and_name_the_amts_red(web):
     css = web.get("/static/theme.css").text
     assert "--brand: #b32" in css  # AMTS red, not the Delhi dashboard's green
     assert web.get("/api/collector").json()["on"] is False
+
+
+# ---- buses without a trip that move along the line are put into the direction list, marked as assumed ----
+
+
+def test_a_checked_bus_moving_along_the_line_joins_the_direction_list_as_assumed(web, server, backend):
+    # the registry knows ABAC-66 from this route; two saved fixes 3 min apart, 400 m along the line, prove it moves
+    web.get("/api/route", params={"route": "71/1sh", "line": True})
+    d = web.get("/api/route", params={"route": "71/1sh", "line": True}).json()["directions"][0]
+    line = d["line"]
+    a, b = line[200], line[215]
+    backend.fleet.record([("71/1sh", "ABAC-66", 1605)], "route", when="2026-12-24T09:00:00+05:30")
+    gps = "26-12-2026 11:58:30"
+    backend.fleet.record_fix("ABAC-66", "2026-12-26T11:55:30+05:30", a[0], a[1])
+    server["trip"]["ABAC-66"] = bus_trip_answer("ABAC-66", lat=b[0], lon=b[1], with_trip=False, gps=gps)
+    res = web.post("/api/route/check", params={"route": "71/1sh", "regno": "ABAC-66"}).json()
+    assert res["assessment"]["state"] == "moving" and res["assessment"]["on_line"]
+    r = web.get("/api/route", params={"route": "71/1sh", "max_age_s": 300}).json()
+    listed = [x for dd in r["directions"] for x in dd["buses"] if x["regno"] == "ABAC-66"]
+    assert len(listed) == 1 and listed[0]["assumed"] is True and listed[0]["progress"]["pct"] > 0
+    assert listed[0]["assumed_basis"]
+    assert r["missing_total"] == 0 and all(m["regno"] != "ABAC-66" for m in r["missing"])
+    assert r["watch"][0]["regno"] == "ABAC-66" and r["watch"][0]["assumed"] is True
+
+
+def test_buses_that_are_parked_or_off_the_line_stay_in_the_seen_before_list(web, server, backend):
+    backend.fleet.record([("71/1sh", "ABAC-66", 1605)], "route", when="2026-12-24T09:00:00+05:30")
+    server["trip"]["ABAC-66"] = bus_trip_answer("ABAC-66", lat=23.2, lon=72.9, with_trip=False)  # nowhere near the line
+    web.post("/api/route/check", params={"route": "71/1sh", "regno": "ABAC-66"})
+    r = web.get("/api/route", params={"route": "71/1sh", "max_age_s": 300}).json()
+    assert [m["regno"] for m in r["missing"]] == ["ABAC-66"]
+    assert not any(b.get("assumed") for dd in r["directions"] for b in dd["buses"])
+    assert r["watch"][0] == {
+        "regno": "ABAC-66",
+        "vehicle_id": 1605,
+        "assumed": False,
+        "checked_at": r["missing"][0]["checked"]["checked_at"],
+    }
