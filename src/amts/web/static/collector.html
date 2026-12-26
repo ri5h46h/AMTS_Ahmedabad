@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<script src="/static/theme-init.js"></script>
+<title>AMTS collector</title>
+<link rel="stylesheet" href="/static/theme.css">
+</head>
+<body>
+<header>
+  <h1><span class="logo">AMTS</span>Collector <span class="sub">saves bus positions into data/</span></h1>
+  <div class="hright">
+    <div id="pill"><i></i><span class="chip">checking</span></div>
+    <a class="navlink" href="/">&larr; Dashboard</a>
+    <a class="navlink" href="/docs" target="_blank" rel="noopener">API docs</a>
+    <div class="themesw" id="themesw" role="group" aria-label="Colour theme"></div>
+  </div>
+</header>
+
+<main class="page">
+  <div class="wrap">
+
+    <section class="card" id="top">
+      <div class="big">
+        <button class="sw" id="sw" aria-label="Collector switch" data-tip="Turn recording on or off"></button>
+        <div class="bigstate" id="bigstate">...</div>
+        <div class="btns" id="btns"></div>
+      </div>
+      <div id="topmsg"></div>
+    </section>
+
+    <section class="card" id="setup">
+      <h2>What to collect <span class="r dim" id="setuphint"></span></h2>
+      <div class="chips startonly" id="rchips"></div>
+      <div class="row startonly">
+        <div class="ac"><input id="rpick" type="text" autocomplete="off" spellcheck="false" placeholder="Add a route: 71/1sh, 66/3, 72 ..."><div class="ac-list" hidden></div></div>
+      </div>
+      <label class="chk startonly" style="margin-top:10px"><input type="checkbox" id="allr"> all routes (a slow sweep of the whole city)</label>
+      <div id="allwarn" class="warnbox startonly" hidden>Every route is asked about in turn, a few seconds apart. That is a lot more requests than a few chosen routes. Please do this only when AMC has agreed to it.</div>
+      <div class="form">
+        <label class="fld">Pause after each request (seconds)<input type="number" id="gap" min="2" max="120" step="1" value="4"><small id="gaphint">At least 2 s, so only one request is on its way at a time.</small></label>
+        <label class="fld">Ask a route with buses again after (seconds)<input type="number" id="every" min="10" max="3600" step="10" value="60"><small>A route with no buses waits much longer.</small></label>
+        <div class="fld">Buses without a trip<label class="chk"><input type="checkbox" id="idle" checked> also ask about them one by one</label>
+          <input type="number" id="idlemax" min="1" max="200" step="1" value="60"><small>Most buses to ask about each round</small></div>
+      </div>
+      <div class="row startonly" style="margin-top:12px"><button class="btn primary" id="go">Start collecting</button><span class="dim" id="gohint"></span></div>
+      <div class="row liveonly" style="margin-top:12px" hidden><button class="btn primary" id="apply">Apply the changes</button><span class="dim" id="applyhint">The routes can only be changed by turning the collector off and on again.</span></div>
+      <div class="infobox">Reminder: whether AMC allows continuous collection is still not settled. Until it is, keep to a few routes and a pause of 4 s or more. The switch is always OFF when this server starts.</div>
+    </section>
+
+    <section id="live" style="display:grid;gap:14px" hidden>
+      <div class="card"><h2>This run <span class="r" id="runinfo"></span></h2><div class="tiles" id="tiles"></div></div>
+      <div class="card"><h2>Rows not saved <span class="r dim">(these are checks; nothing is wrong when they are small)</span></h2><div id="skips"></div></div>
+      <div class="card"><h2>Routes <span class="r dim" id="routesinfo"></span></h2><div class="scroll"><table class="t" id="routes"></table></div></div>
+      <div class="card" id="lanecard"><h2>Buses without a trip <span class="r dim" id="laneinfo"></span></h2><div id="lane"></div></div>
+    </section>
+
+    <section class="card"><h2>Today's files <span class="r dim">(also when the collector is off)</span></h2><div id="files2"></div></section>
+    <section class="card"><h2>What happened</h2><div class="scroll" id="events"></div></section>
+  </div>
+</main>
+
+<script src="/static/common.js"></script>
+<script src="/static/collector.js"></script>
+</body>
+</html>
