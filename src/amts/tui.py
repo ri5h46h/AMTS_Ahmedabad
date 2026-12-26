@@ -36,6 +36,7 @@ from typing import Any
 from amts import mapview
 from amts.api import (
     IST,
+    MAX_RETRIES,
     AmtsClient,
     ApiError,
     Board,
@@ -46,7 +47,7 @@ from amts.api import (
     parse_bus_trip,
     parse_route_live,
 )
-from amts.fleet import Fleet, TripFix, base_route_no, plate_key
+from amts.fleet import Fleet, base_route_no, plate_key, record_live_route
 from amts.geo import ON_ROUTE_M, Leg
 from amts.idle import MAX_CHECK, IdleResult, check_bus
 from amts.masters import Masters, RefreshResult, Shapes, age_text
@@ -352,23 +353,7 @@ class App:
         """Remember the buses seen, work out which known buses are missing, load route shapes."""
         try:
             if self.fleet and view.route_no:
-                seen = [(view.route_no, b.number, b.vehicle_id) for d in view.directions for b in d.buses]
-                self.fleet.record(seen, "route")
-                self.fleet.record_trip_fixes(
-                    TripFix(
-                        b.number,
-                        view.route_no,
-                        d.route_id,
-                        d.to,
-                        b.lat,
-                        b.lon,
-                        b.last_refresh.isoformat(timespec="seconds"),
-                    )
-                    for d in view.directions
-                    for b in d.buses
-                    if b.lat is not None and b.lon is not None and b.last_refresh is not None
-                )
-                self.fleet.clear_assumed([b.number for d in view.directions for b in d.buses])  # real data wins
+                record_live_route(self.fleet, view)
                 live_keys = {plate_key(b.number) for d in view.directions for b in d.buses}
                 self.missing[base_route_no(view.route_no)] = [
                     s for s in self.fleet.buses_of(view.route_no) if plate_key(s.regno) not in live_keys
@@ -1202,8 +1187,18 @@ def main(argv: list[str] | None = None, *, client: AmtsClient | None = None, mas
     parser.add_argument(
         "command",
         nargs="?",
-        choices=["refresh", "status", "fleet"],
-        help="refresh: download saved lists; status: check endpoints; fleet: print the buses seen on each route",
+        choices=["refresh", "status", "fleet", "collect"],
+        help="refresh: download saved lists; status: check endpoints; fleet: print the buses seen on each route; "
+        "collect: visit every route and save positions (see amts collect --help)",
+    )
+    parser.add_argument("--plain", action="store_true", help="with 'collect': text lines instead of the screen")
+    parser.add_argument("--once", action="store_true", help="with 'collect': ask about every route once, then exit")
+    parser.add_argument("--limit", type=int, default=0, help="with 'collect': only the first N routes (a trial run)")
+    parser.add_argument(
+        "--only", help="with 'collect': only these route numbers, comma separated, for example 71/1sh,101sh"
+    )
+    parser.add_argument(
+        "--gap", type=float, default=4.0, help="with 'collect': seconds to wait after each request (min 2)"
     )
     parser.add_argument("--csv", metavar="FILE", help="with 'fleet': write the list to this CSV file")
     parser.add_argument("--route", help="with 'fleet': only this route number, for example 71/1sh")
@@ -1215,7 +1210,8 @@ def main(argv: list[str] | None = None, *, client: AmtsClient | None = None, mas
     args = parser.parse_args(argv)
 
     own_client = client is None
-    client = client or AmtsClient()
+    # The collector backs off by itself, so its client must not retry on top of that (3 requests per failure).
+    client = client or AmtsClient(max_retries=0 if args.command == "collect" else MAX_RETRIES)
     masters = masters or Masters().load()
     try:
         if args.command == "refresh":
@@ -1225,6 +1221,10 @@ def main(argv: list[str] | None = None, *, client: AmtsClient | None = None, mas
                 on_result=lambda r: print(f"{r.name:<16}{r.status:<10}{r.rows or '-':>6}  {r.message}"),
             )
             return 0 if all(r.status == "updated" for r in results) else 1
+        if args.command == "collect":
+            from amts.collect_ui import run_collect
+
+            return run_collect(client, masters, args)
         if args.command == "fleet":
             return _print_fleet(Fleet(masters.root.parent / "fleet.db"), args.route, args.csv)
         if args.command == "status":

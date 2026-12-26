@@ -212,6 +212,11 @@ class AmtsClient:
         self._sleep = sleep
         self._clock = clock
         self._last_at: float | None = None
+        # simple counters, for screens that show how much we have asked the server
+        self.requests_sent = 0
+        self.bytes_received = 0
+        self.last_bytes = 0
+        self.last_seconds = 0.0
         self._lock = threading.Lock()  # the screen uses several threads; keep to one request at a time
         self._http = httpx.Client(
             timeout=httpx.Timeout(READ_TIMEOUT_S, connect=5.0),
@@ -236,7 +241,8 @@ class AmtsClient:
                     wait = self._min_interval - (self._clock() - self._last_at)
                     if wait > 0:
                         self._sleep(wait)
-                self._last_at = self._clock()
+                self._last_at = started = self._clock()
+                self.requests_sent += 1
                 try:
                     response = self._http.request(method, url, **kwargs)
                 except httpx.ReadTimeout as exc:
@@ -246,6 +252,9 @@ class AmtsClient:
                     if attempt >= self._max_retries:
                         raise ApiError(f"network error: {exc}", url=url) from exc
                 else:
+                    self.last_bytes = len(response.content)
+                    self.last_seconds = self._clock() - started
+                    self.bytes_received += self.last_bytes
                     if response.status_code < 500:
                         break
                     if attempt >= self._max_retries:

@@ -271,6 +271,15 @@ class Fleet:
         if keys:
             self._run(lambda con: con.executemany("DELETE FROM assumed WHERE regno_key = ?", keys))
 
+    def recent_routes(self, since_iso: str) -> set[str]:
+        """Route numbers with a sighting at or after this time (ISO text, Indian time)."""
+        rows = self._run(
+            lambda con: con.execute(
+                "SELECT DISTINCT route_no FROM sightings WHERE last_seen >= ?", (since_iso,)
+            ).fetchall()
+        )
+        return {r[0] for r in rows or []}
+
     def export_csv(self, path: Path) -> int:
         rows = self.all()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -280,6 +289,25 @@ class Fleet:
             for s in rows:
                 w.writerow([s.route_no, s.regno, s.vehicle_id or "", s.first_seen, s.last_seen, s.times_seen, s.source])
         return len(rows)
+
+
+def record_live_route(fleet: Fleet, view, source: str = "route") -> set[str]:
+    """Remember every bus a route answer lists (registry, last listed position) and drop guesses about them.
+
+    Returns the plate keys of the listed buses. Used by the explorer and by the collector.
+    """
+    listed = [(d, b) for d in view.directions for b in d.buses]
+    keys = {plate_key(b.number) for _, b in listed}
+    if not view.route_no or not listed:
+        return keys
+    fleet.record([(view.route_no, b.number, b.vehicle_id) for _, b in listed], source)
+    fleet.record_trip_fixes(
+        TripFix(b.number, view.route_no, d.route_id, d.to, b.lat, b.lon, b.last_refresh.isoformat(timespec="seconds"))
+        for d, b in listed
+        if b.lat is not None and b.lon is not None and b.last_refresh is not None
+    )
+    fleet.clear_assumed([b.number for _, b in listed])  # real data wins over our guesses
+    return keys
 
 
 IDLE_LOG_HEADER = [
