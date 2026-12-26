@@ -9,11 +9,10 @@ from pathlib import Path
 import pytest
 from test_route_screen import app, bus_trip_answer, key, open_route, server, text  # noqa: F401 (fixtures)
 
-from amts import citymap, gzcsv
+from amts import gzcsv
 from amts.api import IST
 from amts.collector import POSITION_COLUMNS
 from amts.fleetdata import PositionFeed
-from amts.mapview import Viewport
 
 NOW = datetime(2026, 12, 25, 19, 39, 30, tzinfo=IST)  # the clock the app fixture uses
 DAY = "2026-12-25"
@@ -195,117 +194,7 @@ def test_a_stopped_collector_is_said_on_screen(fleet_app, day_file):
 def test_esc_goes_back_and_the_fleet_screen_is_not_stacked_twice(fleet_app, day_file):
     write(day_file, [fix("ABAC-60", 20)])
     load(fleet_app)
-    key(fleet_app, "F", "m", "m")
+    key(fleet_app, "F", "F")
     assert fleet_app.view.mode == "fleet"
     key(fleet_app, 27)
     assert fleet_app.view.mode == "home"
-
-
-# ---- the city map ----
-
-
-def many(n, **kw):
-    return [fix(f"ABAC-{i:02d}", 20, 23.0 + i * 0.01, 72.55 + i * 0.01, vid=1600 + i, **kw) for i in range(n)]
-
-
-def test_m_opens_the_city_map_with_a_count_line(fleet_app, day_file):
-    write(day_file, many(5) + [fix("ABAC-90", 5000, 23.1, 72.6), fix("ABAC-91", 20, 23.05, 72.6, trip=False)])
-    load(fleet_app)
-    key(fleet_app, "F", "m")
-    screen = text(fleet_app)
-    assert fleet_app.view.mode == "city" and "7 buses: 5 with a trip, 1 without, 1 with a fix older" in screen
-    assert screen.count("o") > 5 and "?" in screen and "." in screen
-
-
-def test_b_selects_a_bus_and_enter_opens_it(fleet_app, day_file):
-    write(day_file, many(3))
-    load(fleet_app)
-    key(fleet_app, "F", "m", "b")
-    screen = text(fleet_app)
-    assert "ABAC-00" in screen and "(Enter opens it)" in screen
-    key(fleet_app, 10)
-    assert fleet_app.view.mode == "bus"
-
-
-def test_zooming_in_shows_plates_and_arrows(fleet_app, day_file):
-    write(day_file, [fix("ABAC-66", 20, 23.03, 72.58)])
-    load(fleet_app)
-    key(fleet_app, "F", "m")
-    text(fleet_app)
-    for _ in range(12):
-        key(fleet_app, "+")
-    assert "66>" in text(fleet_app)
-
-
-def test_pan_and_fit(fleet_app, day_file):
-    write(day_file, many(4))
-    load(fleet_app)
-    key(fleet_app, "F", "m")
-    text(fleet_app)
-    vp0 = fleet_app.view.state["vp"]
-    key(fleet_app, ord("l"))
-    assert fleet_app.view.state["vp"].x > vp0.x
-    key(fleet_app, "0")
-    assert fleet_app.view.state["vp"] is None
-    text(fleet_app)
-    assert fleet_app.view.state["vp"].x == pytest.approx(vp0.x)
-
-
-def test_hide_old_fixes_on_the_map(fleet_app, day_file):
-    write(day_file, [fix("ABAC-60", 20), fix("ABAC-61", 5000, 23.1, 72.6)])
-    load(fleet_app)
-    key(fleet_app, "F", "m", "x")
-    assert "1 buses: 1 with a trip, 0 without, 0 with a fix older" in text(fleet_app)
-
-
-def test_a_tiny_terminal_does_not_crash_the_map(fleet_app, day_file):
-    write(day_file, many(3))
-    load(fleet_app)
-    key(fleet_app, "F", "m")
-    assert "terminal too small" in text(fleet_app, h=8, w=40) or text(fleet_app, h=8, w=40)
-
-
-# ---- the drawing code on its own ----
-
-
-def bus(lat, lon, kind="trip", selected=False, label="60", heading=None):
-    return citymap.CityBus(label, lat, lon, heading, kind, "", selected)
-
-
-def canvas_text(canvas):
-    return "\n".join("".join(ch for ch, _ in row) for row in canvas)
-
-
-def test_stacked_buses_are_counted_when_far_out():
-    vp = Viewport(*citymap.to_xy(23.03, 72.58), 800.0)
-    out = canvas_text(citymap.render(60, 20, vp, [bus(23.03, 72.58)] * 3 + [bus(23.04, 72.60, "idle")]))
-    assert "3" in out and "?" in out
-
-
-def test_ten_or_more_in_a_cell_show_a_star():
-    vp = Viewport(*citymap.to_xy(23.03, 72.58), 800.0)
-    assert "*" in canvas_text(citymap.render(60, 20, vp, [bus(23.03, 72.58)] * 12))
-
-
-def test_zoomed_in_labels_with_arrows_and_a_question_mark_for_no_trip():
-    vp = Viewport(*citymap.to_xy(23.03, 72.58), 20.0)
-    out = canvas_text(citymap.render(60, 20, vp, [bus(23.03, 72.58, "idle", label="66", heading=90)]))
-    assert "66>?" in out
-
-
-def test_fit_contains_every_bus_and_handles_none():
-    buses = [bus(22.95, 72.50), bus(23.10, 72.70)]
-    vp = citymap.fit(buses, 100, 30)
-    for b in buses:
-        x, y = citymap.to_xy(b.lat, b.lon)
-        assert abs(x - vp.x) / vp.m_per_col < 50 and abs(y - vp.y) / (2 * vp.m_per_col) < 15
-    assert citymap.fit([], 100, 30).m_per_col > 0
-    out = canvas_text(citymap.render(40, 10, citymap.fit([], 40, 10), []))
-    assert "km" in out or " m" in out  # the scale bar is always there
-
-
-def test_the_selected_bus_is_marked_with_an_at_sign_when_far_out(fleet_app, day_file):
-    write(day_file, [fix("ABAC-60", 20, 22.9, 72.4), fix("ABAC-61", 20, 23.2, 72.8)])
-    load(fleet_app)
-    key(fleet_app, "F", "m", "b")
-    assert "@" in text(fleet_app)

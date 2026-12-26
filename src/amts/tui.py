@@ -29,11 +29,11 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from amts import citymap, mapview
+from amts import mapview
 from amts.api import (
     IST,
     MAX_RETRIES,
@@ -47,6 +47,7 @@ from amts.api import (
     parse_bus_trip,
     parse_route_live,
 )
+from amts.collector import build_groups
 from amts.fleet import Fleet, base_route_no, plate_key, record_live_route
 from amts.fleetdata import FleetBus, PositionFeed
 from amts.geo import ON_ROUTE_M, Leg
@@ -82,10 +83,10 @@ HELP = [
     "On a route:  m  map of the route line     i  check buses seen on this route before but missing now",
     "             a  automatic check of those buses on / off      [ ]  seconds between two checks",
     "F  fleet: every bus the collector saved today (latest fix), from data/positions. Needs amts collect running.",
-    "             s sort   x hide old fixes   m city map   Enter open bus   f reread the file",
-    "City map:    arrows pan  + / - zoom  0 fit all  b / B next / previous bus  c centre  Enter open bus",
-    "             far out: o trip  ? no trip  . old fix  2..9 or * several buses in one cell; zoomed in: plate and arrow",
-    "On the map:  arrows or h j k l  pan      + / -  zoom      0  fit the route      b  next bus",
+    "             s sort   x hide old fixes   Enter open bus   f reread the file",
+    "On a bus:    m  that bus on the map of its route (its trip route, else the last route it was seen on)",
+    "             a bus with no trip is drawn where it is (or was last seen), with ! when far from the route line",
+    "On the map:  arrows or h j k l  pan      + / -  zoom (stop names appear)      0  fit      b  next bus",
     "             c  centre on the bus        d  other direction",
     "",
     "What you are looking at",
@@ -536,29 +537,26 @@ class App:
             self.fetch_live(target)
 
     def feed_loop(self) -> None:
-        """Read the collector's file while the fleet screen or the city map is open. Reads only, never asks the server."""
+        """Read the collector's file while the fleet screen is open. Reads only, never asks the server."""
         while not self.quit:
             self.feed_wake.wait(timeout=3.0)
             self.feed_wake.clear()
             if self.quit:
                 return
-            if self.feed is not None and self.view.mode in ("fleet", "city"):
+            if self.feed is not None and self.view.mode == "fleet":
                 self.feed.refresh(self.clock())
 
-    def open_fleet(self, mode: str = "fleet") -> None:
+    def open_fleet(self) -> None:
         if self.feed is None:
             self.say("no data folder for the collector's positions")
             return
-        if self.view.mode == mode:
+        if self.view.mode == "fleet":
             return
-        if self.view.mode in ("fleet", "city"):
-            self.view = View(mode, {"sort": 0, "hide_stale": False, "sel": None, "vp": None})
-        else:
-            self.go(mode, sort=0, hide_stale=False, sel=None, vp=None)
+        self.go("fleet", sort=0, hide_stale=False)
         self.feed_wake.set()
 
     def fleet_buses(self) -> list[FleetBus]:
-        """Buses for the fleet screen and city map, in the order chosen with s (hide old fixes with x)."""
+        """Buses for the fleet screen, in the order chosen with s (hide old fixes with x)."""
         if self.feed is None:
             return []
         st = self.view.state
@@ -663,8 +661,6 @@ class App:
             return
         if mode == "map" and self._key_map(k):
             return
-        if mode == "city" and self._key_city(k):
-            return
         if mode == "fleet" and self._key_fleet(k):
             return
         if k in (ESC, ord("q")):
@@ -688,10 +684,10 @@ class App:
             if mode != "status":
                 self.go("status")
             self.start_status()
-        elif k == ord("F") and mode in ("home", "route", "bus", "board", "fleet", "city"):
-            self.open_fleet("fleet")
+        elif k == ord("F") and mode in ("home", "route", "bus", "board", "fleet"):
+            self.open_fleet()
         elif k == ord("f"):
-            if mode in ("fleet", "city"):
+            if mode == "fleet":
                 if self.feed is not None:
                     self.feed.refresh(self.clock(), force=True)
             elif mode == "home":
@@ -706,6 +702,8 @@ class App:
             self.change_auto_gap(-1 if k == ord("[") else 1)
         elif k == ord("m") and mode == "route":
             self.open_map()
+        elif k == ord("m") and mode == "bus":
+            self.open_bus_map()
         elif k in ENTER_KEYS:
             self._enter()
         else:
@@ -717,15 +715,101 @@ class App:
             self.say("the route is not loaded yet")
             return
         rows = self.route_rows()
-        dir_idx, sel = 0, 0
-        if rows and self.view.cursor < len(rows) and rows[self.view.cursor].kind == "live":
-            chosen = rows[self.view.cursor].bus
-            for di, d in enumerate(live.view.directions):
-                for bi, b in enumerate(d.buses):
-                    if b is chosen:
-                        dir_idx, sel = di, bi
+        dir_idx, sel, focus = 0, 0, None
+        if rows and self.view.cursor < len(rows):
+            row = rows[self.view.cursor]
+            if row.kind == "live":
+                for di, d in enumerate(live.view.directions):
+                    for bi, b in enumerate(d.buses):
+                        if b is row.bus:
+                            dir_idx, sel = di, bi
+            else:  # a bus seen on this route before: show where it is (or was last) on this route's line
+                spot = self._bus_spot(row.regno, row.vehicle_id)
+                if spot is None:
+                    self.say(f"no position known for {row.regno} yet (press i to ask the server)")
+                    return
+                focus = {"regno": row.regno, "has_trip": False, "spot": spot, "why": "seen on this route before"}
         self.go("map", route_id=self.view.state["route_id"], title=self.view.state.get("title", ""),
-                dir_idx=dir_idx, sel=sel, vp=None)  # fmt: skip
+                dir_idx=dir_idx, sel=sel, vp=None, focus=focus, pick_dir=focus is not None)  # fmt: skip
+
+    # ---- one bus on the map of its route ----
+
+    def _bus_spot(self, regno: str, vehicle_id: int | None) -> dict[str, Any] | None:
+        """Where a bus is now or was last seen: {"lat", "lon", "when" (datetime or None), "source" (text)}. Newest wins."""
+        key, found = plate_key(regno), []
+        live = self.live.get(("bus", vehicle_id, regno))
+        trip = live.view if live and isinstance(live.view, BusTrip) else None
+        if trip and trip.lat is not None and trip.lon is not None:
+            found.append({"lat": trip.lat, "lon": trip.lon, "when": trip.updated, "source": "the bus screen"})
+        if self.feed is not None:
+            try:
+                self.feed.refresh(self.clock(), force=True)
+            except Exception:  # extras never stop the screen
+                pass
+            fb = self.feed.buses.get(key)
+            if fb is not None:
+                found.append(
+                    {"lat": fb.lat, "lon": fb.lon, "when": fb.gps_time, "source": "the collector's file today"}
+                )
+        for per_route in self.idle.values():
+            r = per_route.get(key)
+            if r is not None and r.lat is not None and r.lon is not None:
+                when = self.clock() - timedelta(seconds=r.gps_age) if r.gps_age is not None else None
+                found.append({"lat": r.lat, "lon": r.lon, "when": when, "source": "a check of this bus"})
+        if self.fleet is not None:
+            tf = self.fleet.last_trip(regno)
+            if tf is not None:
+                try:
+                    when = datetime.fromisoformat(tf.gps_time)
+                except ValueError:
+                    when = None
+                found.append({"lat": tf.lat, "lon": tf.lon, "when": when, "source": "the last time a route listed it"})
+        if not found:
+            return None
+        oldest = datetime.min.replace(tzinfo=IST)
+        return max(found, key=lambda f: f["when"] or oldest)
+
+    def _bus_route(self, regno: str, trip: BusTrip | None) -> tuple[str, str]:
+        """(route number, why we think so). The trip's own route when there is one, else the saved history."""
+        if trip is not None and trip.has_trip and trip.route_no:
+            return base_route_no(trip.route_no), "its active trip"
+        if self.fleet is not None:
+            tf = self.fleet.last_trip(regno)
+            if tf is not None and tf.route_no:
+                return base_route_no(
+                    tf.route_no
+                ), f"the last route that listed it with a trip ({tf.gps_time[:16].replace('T', ' ')})"
+            seen = sorted(self.fleet.routes_of(regno), key=lambda x: x.last_seen, reverse=True)
+            if seen:
+                return seen[0].route_no, f"the route it was seen on last ({seen[0].last_seen[:16].replace('T', ' ')})"
+        if self.feed is not None:
+            fb = self.feed.buses.get(plate_key(regno))
+            if fb is not None and (fb.route or fb.last_route):
+                return base_route_no(fb.route or fb.last_route), "the collector's file today"
+        return "", ""
+
+    def open_bus_map(self) -> None:
+        """m on a bus screen: the route line with its stops, and this bus where it is (or was last seen)."""
+        st = self.view.state
+        regno, vid = st["regno"], st["vehicle_id"]
+        live = self._live()
+        trip = live.view if live and isinstance(live.view, BusTrip) else None
+        spot = self._bus_spot(regno, vid)
+        if spot is None:
+            self.say("no position is known for this bus yet")
+            return
+        base, why = self._bus_route(regno, trip)
+        if not base:
+            self.say("no route is known for this bus (never listed with a trip, never seen on a route)")
+            return
+        group = next((g for g in build_groups(self.masters.rows("routes")) if g.base == base), None)
+        if group is None:
+            self.say(f"route {base} is not in the saved route list")
+            return
+        focus = {"regno": regno, "has_trip": bool(trip and trip.has_trip), "spot": spot, "why": why}
+        self.go(
+            "map", route_id=group.route_id, title=group.route_no, dir_idx=0, sel=0, vp=None, focus=focus, pick_dir=True
+        )
 
     def _key_map(self, k: int) -> bool:
         """Map keys. Returns True when the key was used here."""
@@ -751,6 +835,8 @@ class App:
         elif k in (ord("d"), 9):
             st["dir_idx"] = (st["dir_idx"] + 1) % len(live.view.directions)
             st["sel"], st["vp"] = 0, None
+        elif k == ord("c") and st.get("focus_xy") and leg is not None and leg.ok:
+            st["vp"] = mapview.centred_on(leg, *st["focus_xy"], vp)
         elif k in (ord("b"), ord("c")) and d.buses:
             if k == ord("b"):
                 st["sel"] = (st["sel"] + 1) % len(d.buses)
@@ -770,52 +856,9 @@ class App:
         elif k == ord("x"):
             st["hide_stale"] = not st.get("hide_stale")
             self.view.cursor = 0
-        elif k in (ord("m"), ord("M")):
-            self.open_fleet("city")
         else:
             return False
         return True
-
-    def _key_city(self, k: int) -> bool:
-        st = self.view.state
-        vp = st.get("vp")
-        w, h = st.get("size", (80, 20))
-        buses = self.fleet_buses()
-        dx, dy = max(2, w // 4), max(1, h // 4)
-        moves = {curses.KEY_LEFT: (-dx, 0), ord("h"): (-dx, 0), curses.KEY_RIGHT: (dx, 0), ord("l"): (dx, 0),
-                 curses.KEY_UP: (0, dy), ord("k"): (0, dy), curses.KEY_DOWN: (0, -dy), ord("j"): (0, -dy)}  # fmt: skip
-        keys = [plate_key(b.regno) for b in buses]
-        cur = next((b for b in buses if plate_key(b.regno) == st.get("sel")), None)
-        if k in moves and vp is not None:
-            st["vp"] = mapview.pan(vp, *moves[k])
-        elif k in (ord("+"), ord("=")) and vp is not None:
-            st["vp"] = mapview.zoom(vp, 1 / 1.5)
-        elif k in (ord("-"), ord("_")) and vp is not None:
-            st["vp"] = mapview.zoom(vp, 1.5)
-        elif k == ord("0"):
-            st["vp"] = None  # fit all buses on the next draw
-        elif k in (ord("b"), ord("B")) and keys:
-            i = keys.index(st["sel"]) if st.get("sel") in keys else -1
-            st["sel"] = keys[(i + (1 if k == ord("b") else -1)) % len(keys)]
-            cur = next(b for b in buses if plate_key(b.regno) == st["sel"])
-            if vp is not None:
-                st["vp"] = citymap.centred_on(self._city_bus(cur, self.clock()), vp)
-        elif k == ord("c") and cur is not None and vp is not None:
-            st["vp"] = citymap.centred_on(self._city_bus(cur, self.clock()), vp)
-        elif k == ord("x"):
-            st["hide_stale"] = not st.get("hide_stale")
-        elif k in ENTER_KEYS and cur is not None:
-            self._open_bus(cur.vehicle_id or self._vehicle_id_for(cur.regno), cur.regno)
-        elif k in (ord("m"), ord("M")):
-            self.open_fleet("fleet")
-        else:
-            return False
-        return True
-
-    def _city_bus(self, b: FleetBus, now: datetime, selected: bool = False) -> citymap.CityBus:
-        age = b.age(now)
-        kind = "stale" if age > GPS_STALE_S else ("trip" if b.has_trip else "idle")
-        return citymap.CityBus(mapview.short_label(b.regno), b.lat, b.lon, b.heading, kind, gps_style(age), selected)
 
     def _move(self, k: int) -> None:
         v = self.view
@@ -924,9 +967,9 @@ class App:
         if h < 6 or w < 40:
             scr.put(0, 0, "terminal too small", "warn")
             return
-        if self.view.mode in ("map", "city"):
+        if self.view.mode == "map":
             self._header(scr, w)
-            (self._draw_map if self.view.mode == "map" else self._draw_city)(scr, h, w)
+            self._draw_map(scr, h, w)
             self._footer(scr, h, w)
             return
         body = getattr(self, f"_draw_{self.view.mode}")
@@ -943,7 +986,6 @@ class App:
             "route": "route",
             "map": "map",
             "fleet": "fleet (collector data)",
-            "city": "city map (collector data)",
             "bus": "bus",
             "board": "stop board",
             "status": "status",
@@ -961,9 +1003,8 @@ class App:
             "search": "type to filter  Up/Down choose  Enter open  Esc cancel",
             "route": "Up/Down choose  Enter open bus  m map  i check missing buses  f refresh  Esc back",
             "map": "arrows pan  +/- zoom  0 fit  b next bus  c centre  d direction  i check missing  Esc back",
-            "fleet": "Up/Down choose  Enter open bus  s sort  x hide old fixes  m city map  f reread  Esc back",
-            "city": "arrows pan  +/- zoom  0 fit  b/B next/previous bus  c centre  Enter open bus  x hide old  m list  Esc back",
-            "bus": "Up/Down scroll  f refresh  Esc back",
+            "fleet": "Up/Down choose  Enter open bus  s sort  x hide old fixes  f reread  Esc back",
+            "bus": "Up/Down scroll  m map  f refresh  Esc back",
             "board": "Up/Down choose  Enter open bus  f refresh  Esc back",
             "status": "t run again  Esc back",
             "help": "Esc back",
@@ -1188,96 +1229,6 @@ class App:
             return f"last listed with a trip at {when}: {what}"
         return f"last listed with a trip at {when} on {lt.route_no}"
 
-    def _draw_map(self, scr: Any, h: int, w: int) -> None:
-        st = self.view.state
-        live = self._live()
-        view = live.view if live else None
-        top, bottom = 1, h - 1  # header row 0, footer row h-1
-        if not isinstance(view, RouteLive) or not view.directions:
-            scr.put(top + 1, 1, "loading...", "dim")
-            return
-        d = view.directions[st["dir_idx"] % len(view.directions)]
-        leg = self._leg_for(d)
-        title = f"Map {st.get('title', '')}   {d.frm} -> {d.to}   (d = other direction)"
-        scr.put(top, 0, fit(title, w), "bold")
-        if leg is None or not leg.ok:
-            reason = (
-                leg.note
-                if leg is not None
-                else (
-                    self.leg_errors[d.route_id][1] if d.route_id in self.leg_errors else "route line is still loading"
-                )
-            )
-            scr.put(top + 2, 1, fit(f"no map for this direction: {reason}", w - 2), "warn")
-            return
-        info_rows = 3
-        mh = bottom - (top + 1) - info_rows
-        if mh < 4 or w < 30:
-            scr.put(top + 2, 1, "terminal too small for the map", "warn")
-            return
-        st["size"] = (w, mh)
-        if st.get("vp") is None:
-            st["vp"] = mapview.fit(leg, w, mh)
-        vp = st["vp"]
-        sel = st["sel"] % len(d.buses) if d.buses else 0
-        buses = []
-        for n, b in enumerate(d.buses):
-            if b.lat is None or b.lon is None:
-                continue
-            age = age_seconds(b.last_refresh)
-            buses.append(
-                mapview.MapBus(mapview.short_label(b.number), b.lat, b.lon, b.heading, gps_style(age), n == sel)
-            )
-        route_no = base_route_no(view.route_no)
-        for s_ in self.missing.get(route_no, []):
-            r = self.idle.get(route_no, {}).get(plate_key(s_.regno))
-            if r and r.lat is not None and r.lon is not None and r.assess and r.assess.on_line:
-                if r.direction is not None:
-                    show = r.direction is d  # we think we know its direction
-                else:
-                    p = leg.progress(r.lat, r.lon)
-                    show = p is not None and p.off_m <= ON_ROUTE_M  # halted at a route end: shown on both
-                if show:
-                    halted = r.state in ("halted", "stopped", "gps silent")
-                    buses.append(
-                        mapview.MapBus(
-                            mapview.short_label(s_.regno),
-                            r.lat,
-                            r.lon,
-                            None if halted else r.heading,
-                            "dim",
-                            idle=True,
-                            halted=halted,
-                        )
-                    )
-        stop_hl = None
-        if d.buses:
-            p = self._bus_progress(d, d.buses[sel])
-            stop_hl = p.next_stop if p else None
-        canvas = mapview.render(w, mh, vp, leg, buses, highlight_stop=stop_hl)
-        mapview.draw(scr, top + 1, canvas)
-        y = top + 1 + mh
-        if d.buses:
-            b = d.buses[sel]
-            p = self._bus_progress(d, b)
-            age = age_seconds(b.last_refresh)
-            if p is not None:
-                head = f"{b.number}  {p.state if p.state != 'en route' else f'{p.pct:.0f}% of the way'}"
-                tail = f"next stop: {p.next_stop or '-'} ({mapview.metres_label(p.to_next_m)})   after: {p.prev_stop or '-'}"
-            else:
-                head, tail = b.number, "no progress for this bus"
-            scr.put(
-                y,
-                0,
-                fit(f"{head}   GPS {short_age(age)} ago   heading {b.heading if b.heading is not None else '-'}", w),
-                gps_style(age) or "bold",
-            )
-            scr.put(y + 1, 0, fit(tail, w), "")
-        else:
-            scr.put(y, 0, "no buses on this direction right now", "dim")
-        note = f"{len(d.buses)} buses, arrow = heading, 66^? = no trip but moving (guess), (66) = no trip and halted (guess)"
-        scr.put(y + 2, 0, fit(note, w), "dim")
-
     def _feed_status(self, now: datetime) -> tuple[str, str]:
         """(text, style) saying where the data comes from and how fresh the file is."""
         f = self.feed
@@ -1330,52 +1281,175 @@ class App:
             lines.append(Line(row, gps_style(age), item=n))
         return lines, min(self.view.cursor, len(buses) - 1)
 
-    def _draw_city(self, scr: Any, h: int, w: int) -> None:
+    def _pick_direction(self, view: RouteLive, focus: dict[str, Any]) -> bool:
+        """Choose the direction for a focused bus: the one that lists it now, else the one whose line it is nearest to.
+        Returns False while a route line is still loading (try again at the next draw)."""
+        key = plate_key(focus["regno"])
+        spot = focus["spot"]
+        best: tuple[float, int] | None = None
+        ready = True
+        for i, d in enumerate(view.directions):
+            if any(plate_key(b.number) == key for b in d.buses):
+                best = (-1.0, i)
+                break
+            leg = self._leg_for(d)
+            if leg is None or not leg.ok:
+                if d.route_id is not None and d.route_id not in self.leg_errors and self.shapes is not None:
+                    ready = False
+                continue
+            p = leg.progress(spot["lat"], spot["lon"])
+            score = p.off_m if p is not None else 1e12
+            if best is None or score < best[0]:
+                best = (score, i)
         st = self.view.state
-        now = self.clock()
-        top, bottom = 1, h - 1
-        buses = self.fleet_buses()
+        if best is not None and best[1] != st["dir_idx"]:
+            st["dir_idx"], st["vp"], st["sel"] = best[1], None, 0
+        return ready
+
+    def _draw_map(self, scr: Any, h: int, w: int) -> None:
+        st = self.view.state
+        live = self._live()
+        view = live.view if live else None
+        top, bottom = 1, h - 1  # header row 0, footer row h-1
+        if not isinstance(view, RouteLive) or not view.directions:
+            scr.put(top + 1, 1, "loading...", "dim")
+            return
+        focus = st.get("focus")
+        if focus and st.get("pick_dir") and self._pick_direction(view, focus):
+            st["pick_dir"] = False
+        d = view.directions[st["dir_idx"] % len(view.directions)]
+        leg = self._leg_for(d)
+        title = f"Map {st.get('title', '')}   {d.frm} -> {d.to}   (d = other direction)"
+        scr.put(top, 0, fit(title, w), "bold")
+        if leg is None or not leg.ok:
+            reason = (
+                leg.note
+                if leg is not None
+                else (
+                    self.leg_errors[d.route_id][1] if d.route_id in self.leg_errors else "route line is still loading"
+                )
+            )
+            scr.put(top + 2, 1, fit(f"no map for this direction: {reason}", w - 2), "warn")
+            return
         info_rows = 3
         mh = bottom - (top + 1) - info_rows
-        text, style = self._feed_status(now)
-        scr.put(top, 0, fit(f"City map  {text}", w), style or "bold")
         if mh < 4 or w < 30:
             scr.put(top + 2, 1, "terminal too small for the map", "warn")
             return
         st["size"] = (w, mh)
-        marks = [self._city_bus(b, now, plate_key(b.regno) == st.get("sel")) for b in buses]
+        spot = focus["spot"] if focus else None
         if st.get("vp") is None:
-            st["vp"] = citymap.fit(marks, w, mh)
-        canvas = citymap.render(w, mh, st["vp"], marks)
+            st["vp"] = mapview.fit(leg, w, mh, [(spot["lat"], spot["lon"])] if spot else None)
+        vp = st["vp"]
+        fkey = plate_key(focus["regno"]) if focus else None
+        if fkey and not st.get("focus_done"):  # a bus listed with a trip: start with it selected
+            idx = next((n for n, b in enumerate(d.buses) if plate_key(b.number) == fkey), None)
+            if idx is not None:
+                st["sel"] = idx
+            st["focus_done"] = True
+        sel = st["sel"] % len(d.buses) if d.buses else 0
+        buses = []
+        for n, b in enumerate(d.buses):
+            if b.lat is None or b.lon is None:
+                continue
+            age = age_seconds(b.last_refresh)
+            buses.append(
+                mapview.MapBus(mapview.short_label(b.number), b.lat, b.lon, b.heading, gps_style(age), n == sel)
+            )
+        route_no = base_route_no(view.route_no)
+        for s_ in self.missing.get(route_no, []):
+            if plate_key(s_.regno) == fkey:
+                continue  # drawn below as the chosen bus
+            r = self.idle.get(route_no, {}).get(plate_key(s_.regno))
+            if r and r.lat is not None and r.lon is not None:
+                away = r.assess is not None and not r.assess.on_line
+                if r.assess is not None and r.assess.on_line:
+                    if r.direction is not None:
+                        show = r.direction is d  # we think we know its direction
+                    else:
+                        p = leg.progress(r.lat, r.lon)
+                        show = p is not None and p.off_m <= ON_ROUTE_M  # halted at a route end: shown on both
+                else:
+                    show = True  # away from the line (or not judged): still shown, with a "!"
+                if show:
+                    halted = r.state in ("halted", "stopped", "gps silent")
+                    buses.append(
+                        mapview.MapBus(
+                            mapview.short_label(s_.regno),
+                            r.lat,
+                            r.lon,
+                            None if halted else r.heading,
+                            "dim",
+                            idle=True,
+                            halted=halted,
+                            away=away,
+                        )
+                    )
+        # the bus the person came for, when the route's own list does not have it
+        extra = None
+        if focus and not any(plate_key(b.number) == fkey for b in d.buses):
+            p = leg.progress(spot["lat"], spot["lon"])
+            age = (self.clock() - spot["when"]).total_seconds() if spot["when"] else None
+            away = p is None or p.off_m > ON_ROUTE_M
+            buses.append(
+                mapview.MapBus(
+                    mapview.short_label(focus["regno"]), spot["lat"], spot["lon"], None,
+                    gps_style(age) or "dim", True, idle=not focus["has_trip"], away=away,
+                )
+            )  # fmt: skip
+            extra = (p, age, spot)
+            st["focus_xy"] = (spot["lat"], spot["lon"])
+        else:
+            st["focus_xy"] = None
+        stop_hl = None
+        if d.buses and extra is None:
+            p = self._bus_progress(d, d.buses[sel])
+            stop_hl = p.next_stop if p else None
+        elif extra is not None and extra[0] is not None:
+            stop_hl = extra[0].next_stop
+        canvas = mapview.render(w, mh, vp, leg, buses, highlight_stop=stop_hl)
         mapview.draw(scr, top + 1, canvas)
         y = top + 1 + mh
-        cur = next((b for b in buses if plate_key(b.regno) == st.get("sel")), None)
-        if cur is not None:
-            age = cur.age(now)
-            trip = (
-                f"route {cur.route} to {cur.to}"
-                if cur.has_trip
-                else f"no trip (last seen on route {cur.last_route or '?'})"
-            )
+        if extra is not None:
+            p, age, sp = extra
+            if p is None:
+                where = "not placed on this direction's line"
+            elif p.off_m > ON_ROUTE_M:
+                where = f"{mapview.metres_label(p.off_m)} away from the route line (nearest point {p.pct:.0f}% of the way to {d.to})"
+            elif p.state == "en route":
+                where = f"on the route line, {p.pct:.0f}% of the way to {d.to}; next stop {p.next_stop or '-'}"
+            else:
+                where = f"{p.state}; next stop {p.next_stop or '-'}"
+            trip_text = "has a trip" if focus["has_trip"] else "no active trip"
+            scr.put(y, 0, fit(f"{focus['regno']}   {trip_text}   position from {sp['source']}, {short_age(age)} ago", w),
+                    gps_style(age) or "bold")  # fmt: skip
+            scr.put(y + 1, 0, fit(where, w), "")
+            extra_note = f"route chosen from: {focus['why']}.   ? = no trip, ! = away from the route line"
+        elif d.buses:
+            b = d.buses[sel]
+            p = self._bus_progress(d, b)
+            age = age_seconds(b.last_refresh)
+            if p is not None:
+                head = f"{b.number}  {p.state if p.state != 'en route' else f'{p.pct:.0f}% of the way'}"
+                tail = f"next stop: {p.next_stop or '-'} ({mapview.metres_label(p.to_next_m)})   after: {p.prev_stop or '-'}"
+            else:
+                head, tail = b.number, "no progress for this bus"
             scr.put(
                 y,
                 0,
-                fit(f"{cur.regno}   {trip}   GPS {short_age(age)} ago   (Enter opens it)", w),
+                fit(f"{head}   GPS {short_age(age)} ago   heading {b.heading if b.heading is not None else '-'}", w),
                 gps_style(age) or "bold",
             )
+            scr.put(y + 1, 0, fit(tail, w), "")
         else:
-            scr.put(y, 0, "b picks a bus (next), B (previous)", "dim")
-        n_trip = sum(1 for m in marks if m.kind == "trip")
-        n_idle = sum(1 for m in marks if m.kind == "idle")
-        n_old = sum(1 for m in marks if m.kind == "stale")
-        scr.put(
-            y + 1,
-            0,
-            fit(f"{len(marks)} buses: {n_trip} with a trip, {n_idle} without, {n_old} with a fix older than 10 min", w),
-            "",
+            scr.put(y, 0, "no buses on this direction right now", "dim")
+        note = (
+            f"{len(d.buses)} buses | arrow = heading | 66? = no trip (guess) | (66) = halted (guess) | ! = away from the line "
+            "| + for stop names"
         )
-        legend = "o trip  ? no trip  . old fix  2-9/* several in one cell  (zoom in for plates and arrows)"
-        scr.put(y + 2, 0, fit(legend, w), "dim")
+        if extra is not None:
+            note = extra_note
+        scr.put(y + 2, 0, fit(note, w), "dim")
 
     def _bus_progress(self, d: Any, b: Any) -> Any:
         leg = self._leg_for(d)
@@ -1405,6 +1479,8 @@ class App:
         lines.append(Line("", pin=True))
         if not trip.has_trip:
             lines.append(Line("No active trip for this bus right now (the server says: no data found).", "warn"))
+            lines += self._bus_history(st["regno"])
+            lines.append(Line("m  show this bus on the map of its last route (or where it is now)", "dim"))
             return lines, None
         name_w = max(20, min(44, w - 62))
         lines.append(Line(f"      #  {fit('Stop', name_w)}  Sched   ETA     Actual  API status", "dim", pin=True))
@@ -1423,6 +1499,53 @@ class App:
             self.view.top = max(0, first_up - 5)  # show a few stops before the next one
             self.view.state["placed"] = True
         return lines, min(self.view.cursor, len(trip.stops) - 1)
+
+    def _bus_history(self, regno: str) -> list[Line]:
+        """What is saved about a bus: where it was listed, its last trip position, our guess, the collector's last fix."""
+        lines = [Line(""), Line("Saved about this bus", "bold")]
+        n0 = len(lines)
+        stamp = lambda iso: iso[:16].replace("T", " ")  # noqa: E731
+        if self.fleet is not None:
+            for x in sorted(self.fleet.routes_of(regno), key=lambda x: x.last_seen, reverse=True)[:4]:
+                lines.append(
+                    Line(
+                        f"  seen on route {x.route_no}: last {stamp(x.last_seen)}, {x.times_seen} times, first {stamp(x.first_seen)}"
+                    )
+                )
+            tf = self.fleet.last_trip(regno)
+            if tf is not None:
+                lines.append(
+                    Line(
+                        f"  last listed with a trip: route {tf.route_no} to {tf.to_name or '?'} at {stamp(tf.gps_time)}, position {tf.lat:.5f}, {tf.lon:.5f}"
+                    )
+                )
+            a = self.fleet.assumed_for(regno)
+            if a is not None:
+                to = f" towards {a.to_name}" if a.to_name else ""
+                lines.append(
+                    Line(
+                        f"  OUR GUESS (not AMC data): route {a.route_no}{to}, {a.state}, made {stamp(a.assigned_at)}",
+                        "warn",
+                    )
+                )
+        if self.feed is not None:
+            fb = self.feed.buses.get(plate_key(regno))
+            if fb is not None:
+                age = fb.age(self.clock())
+                trip = f"trip on route {fb.route}" if fb.has_trip else f"no trip (last route {fb.last_route or '?'})"
+                lines.append(
+                    Line(
+                        f"  collector file today: {trip}, GPS {short_age(age)} ago at {fb.lat:.5f}, {fb.lon:.5f}",
+                        gps_style(age),
+                    )
+                )
+        if len(lines) == n0:
+            lines.append(
+                Line(
+                    "  nothing saved yet (the collector and the route screens fill this in as they see the bus)", "dim"
+                )
+            )
+        return lines
 
     def _draw_board(self, w: int) -> tuple[list[Line], int | None]:
         live = self._live()
