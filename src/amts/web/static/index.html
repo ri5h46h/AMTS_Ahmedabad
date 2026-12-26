@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<script src="/static/theme-init.js"></script>
+<title>AMTS Ahmedabad bus dashboard</title>
+<link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
+<link rel="stylesheet" href="/static/theme.css">
+</head>
+<body>
+<header>
+  <h1><span class="logo">AMTS</span>Ahmedabad bus dashboard <span class="sub">live buses, stops, and what the collector saved</span></h1>
+  <div class="hright">
+    <div id="pill"><i></i><span class="chip">checking</span></div>
+    <a class="navlink" href="/collector" data-tip="Save positions into data/ (a separate page; the switch is OFF until you turn it on)">Collector <i class="recdot" id="recdot" hidden></i></a>
+    <a class="navlink" href="/docs" target="_blank" rel="noopener" data-tip="Every endpoint, with a Try it out button">API docs</a>
+  </div>
+</header>
+
+<main>
+  <aside id="side">
+    <div class="tabs" role="tablist">
+      <button id="tab-buses" class="active" data-tab="buses">Buses</button>
+      <button id="tab-fleet" data-tab="fleet">Fleet today</button>
+      <button id="tab-board" data-tab="board">Stop board</button>
+      <button id="tab-history" data-tab="history">History</button>
+      <button id="tab-check" data-tab="check">API check</button>
+    </div>
+
+    <section id="pane-buses" class="pane active">
+      <label class="f" for="rsearch">Route</label>
+      <div class="ac"><input id="rsearch" type="text" autocomplete="off" spellcheck="false" placeholder="Route number, e.g. 71/1sh or 101sh"><div class="ac-list" hidden></div></div>
+      <label class="f" for="vsearch">Bus number</label>
+      <div class="ac"><input id="vsearch" type="text" autocomplete="off" spellcheck="false" placeholder="Number plate or its last digits, e.g. ABAC-66 or 66"><div class="ac-list" hidden></div></div>
+      <div id="bview"></div>
+    </section>
+
+    <section id="pane-fleet" class="pane">
+      <div id="fview"></div>
+    </section>
+
+    <section id="pane-board" class="pane">
+      <label class="f" for="bstop">Bus stop</label>
+      <div class="ac"><input id="bstop" type="text" autocomplete="off" spellcheck="false" placeholder="Start typing a stop name"><div class="ac-list" hidden></div></div>
+      <p class="hint">AMC's own arrival estimates for one stop. The AMC board can take up to a minute to answer.</p>
+      <div id="sview" style="margin-top:10px"></div>
+    </section>
+
+    <section id="pane-history" class="pane">
+      <div id="hview"></div>
+    </section>
+
+    <section id="pane-check" class="pane">
+      <div id="cview"></div>
+    </section>
+
+    <div class="foot" id="foot">Positions come from AMC's open API (not GTFS). Anything marked "our guess" is worked out here from GPS points, not given by AMC.</div>
+  </aside>
+
+  <div id="map"></div>
+  <div class="themesw mapfloat" id="themesw" role="group" aria-label="Colour theme"></div>
+  <div class="stepper mapfloat" id="refsw" role="group" aria-label="Seconds between route updates" data-tip="How often the open route or bus is asked about again"></div>
+  <div class="legend" id="legend" hidden></div>
+</main>
+
+<script src="/static/vendor/leaflet/leaflet.js"></script>
+<script src="/static/common.js"></script>
+<script src="/static/dashboard.js"></script>
+<script src="/static/dashboard2.js"></script>
+</body>
+</html>
