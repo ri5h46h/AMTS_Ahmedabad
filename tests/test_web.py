@@ -26,6 +26,12 @@ ROUTES = [
         "strToStation": "Lal Darwaja",
     },
     {
+        "strRouteId": "4509",
+        "strRouteNo": "71/1sh-D-GV",
+        "strFromStation": "Gandhinagar University",
+        "strToStation": "Vadaj",
+    },
+    {
         "strRouteId": "4519",
         "strRouteNo": "71/1sh-U",
         "strFromStation": "Lal Darwaja",
@@ -115,7 +121,7 @@ def test_docs_openapi_and_both_pages_are_served(web):
 def test_route_search_groups_the_variants_of_one_route_number(web):
     got = web.get("/api/routes", params={"q": "71"}).json()
     assert [r["route"] for r in got] == ["71/1sh"]
-    assert got[0]["route_id"] == 4508 and got[0]["variants"] == 2 and got[0]["to"] == "Lal Darwaja"
+    assert got[0]["route_id"] == 4508 and got[0]["variants"] == 3 and got[0]["to"] == "Lal Darwaja"
     assert web.get("/api/routes", params={"q": "nothing-here"}).json() == []
 
 
@@ -406,7 +412,7 @@ def test_a_collector_running_elsewhere_blocks_the_switch(web, backend):
 
 def test_status_and_health_summarise_the_state(web):
     s = web.get("/api/status").json()
-    assert s["masters"]["counts"]["routes"] == 3 and s["collector"]["state"] == "off" and s["feed"]["exists"] is False
+    assert s["masters"]["counts"]["routes"] == 4 and s["collector"]["state"] == "off" and s["feed"]["exists"] is False
     h = web.get("/api/health").json()
     assert h["routes_known"] == 2 and "routes" in h["lists"]["lists"]
 
@@ -508,3 +514,140 @@ def test_buses_that_are_parked_or_off_the_line_stay_in_the_seen_before_list(web,
         "assumed": False,
         "checked_at": r["missing"][0]["checked"]["checked_at"],
     }
+
+
+def test_a_checked_bus_that_has_a_trip_on_this_route_joins_that_direction_list_via_check(web, server, backend):
+    backend.fleet.record([("71/1sh", "ABAC-66", 1605)], "route", when="2026-12-24T09:00:00+05:30")
+    web.get("/api/route", params={"route": "71/1sh", "line": True})
+    line = web.get("/api/route", params={"route": "71/1sh", "line": True}).json()["directions"][0]["line"]
+    mid = line[150]
+    answer = bus_trip_answer("ABAC-66", lat=mid[0], lon=mid[1], with_trip=True, gps="26-12-2026 11:59:30")
+    answer["RouteDetails"][0]["routeno"] = "71/1sh-D"
+    server["trip"]["ABAC-66"] = answer
+    res = web.post("/api/route/check", params={"route": "71/1sh", "regno": "ABAC-66"}).json()
+    assert res["has_trip"] and res["trip_route_no"] == "71/1sh-D"
+    r = web.get("/api/route", params={"route": "71/1sh", "max_age_s": 300}).json()
+    down = r["directions"][0]
+    assert down["route_id"] == 4508
+    listed = [b for b in down["buses"] if b["regno"] == "ABAC-66"]
+    assert len(listed) == 1 and listed[0]["via_check"] is True and listed[0]["assumed"] is False
+    assert listed[0]["progress"]["pct"] > 0 and listed[0]["trip_route_no"] == "71/1sh-D"
+    assert all(m["regno"] != "ABAC-66" for m in r["missing"])  # it left the "seen before" list
+    assert r["watch"][0]["regno"] == "ABAC-66"  # and it is looked at again soon, like an assumed bus
+
+
+def test_a_bus_with_a_trip_on_another_route_stays_in_the_seen_before_list(web, server, backend):
+    backend.fleet.record([("71/1sh", "ABAC-66", 1605)], "route", when="2026-12-24T09:00:00+05:30")
+    answer = bus_trip_answer("ABAC-66", lat=23.05, lon=72.6, with_trip=True)
+    answer["RouteDetails"][0]["routeno"] = "101sh-D"
+    server["trip"]["ABAC-66"] = answer
+    web.post("/api/route/check", params={"route": "71/1sh", "regno": "ABAC-66"})
+    r = web.get("/api/route", params={"route": "71/1sh", "max_age_s": 300}).json()
+    assert [m["regno"] for m in r["missing"]] == ["ABAC-66"]
+    assert not any(b["regno"] == "ABAC-66" for d in r["directions"] for b in d["buses"])
+
+
+def test_an_old_check_does_not_keep_a_bus_in_a_direction_list(web, server, backend):
+    backend.fleet.record([("71/1sh", "ABAC-66", 1605)], "route", when="2026-12-24T09:00:00+05:30")
+    web.get("/api/route", params={"route": "71/1sh", "line": True})
+    mid = web.get("/api/route", params={"route": "71/1sh", "line": True}).json()["directions"][0]["line"][150]
+    answer = bus_trip_answer("ABAC-66", lat=mid[0], lon=mid[1], with_trip=True)
+    answer["RouteDetails"][0]["routeno"] = "71/1sh-D"
+    server["trip"]["ABAC-66"] = answer
+    web.post("/api/route/check", params={"route": "71/1sh", "regno": "ABAC-66"})
+    backend.clock = lambda: time.time() + 400  # a check stamps the real time; 400 s on it is older than 5 minutes
+    r = web.get("/api/route", params={"route": "71/1sh", "max_age_s": 300}).json()
+    assert [m["regno"] for m in r["missing"]] == ["ABAC-66"]
+    assert not any(b["regno"] == "ABAC-66" for d in r["directions"] for b in d["buses"])
+
+
+def test_opening_a_bus_page_updates_the_position_the_seen_before_list_shows(web, server, backend):
+    from datetime import timedelta
+
+    backend.clock = time.time  # a check stamps the real time, so this test lives in real time too
+    real = datetime.now(IST)
+    stamp = lambda secs: (real - timedelta(seconds=secs)).strftime("%d-%m-%Y %H:%M:%S")  # noqa: E731
+    backend.fleet.record([("71/1sh", "ABAC-66", 1605)], "route", when="2026-12-24T09:00:00+05:30")
+    web.get("/api/route", params={"route": "71/1sh", "line": True})
+    line = web.get("/api/route", params={"route": "71/1sh", "line": True}).json()["directions"][0]["line"]
+    a, b = line[100], line[140]
+    server["trip"]["ABAC-66"] = bus_trip_answer("ABAC-66", lat=a[0], lon=a[1], with_trip=False, gps=stamp(600))
+    web.post("/api/route/check", params={"route": "71/1sh", "regno": "ABAC-66"})
+    m = web.get("/api/route", params={"route": "71/1sh", "max_age_s": 300}).json()["missing"][0]
+    assert m["checked"]["lat"] == a[0] and m["spot"]["lat"] == a[0]
+    # the bus moved; the person opens its page (this asks AMC), then goes back to the list
+    server["trip"]["ABAC-66"] = bus_trip_answer("ABAC-66", lat=b[0], lon=b[1], with_trip=False, gps=stamp(60))
+    assert web.get("/api/bus", params={"regno": "ABAC-66", "vehicle_id": 1605}).json()["spot"]["lat"] == b[0]
+    r = web.get("/api/route", params={"route": "71/1sh", "max_age_s": 300}).json()
+    # two fixes 9 minutes apart, 40 line points along: it is moving on the line, so it moves up as "assumed" with
+    # the NEW position (before this fix it would have stayed at the old one until the next check)
+    listed = [x for d in r["directions"] for x in d["buses"] if x["regno"] == "ABAC-66"]
+    assert len(listed) == 1 and listed[0]["lat"] == b[0] and listed[0]["assumed"] is True
+    assert 58 <= listed[0]["age_s"] <= 64  # its age counted from now
+
+
+def test_a_bus_page_for_a_bus_with_a_trip_names_the_direction_of_its_trip_not_the_nearest_line(web, server, backend):
+    web.get("/api/route", params={"route": "71/1sh", "line": True})
+    down = web.get("/api/route", params={"route": "71/1sh", "line": True}).json()["directions"][0]
+    assert down["route_id"] == 4508  # 71/1sh-D; the position below is ON this direction's line
+    mid = down["line"][150]
+    answer = bus_trip_answer("ABAC-66", lat=mid[0], lon=mid[1], with_trip=True, gps="26-12-2026 11:59:30")
+    answer["RouteDetails"][0]["routeno"] = "71/1sh-U"  # but the trip says it runs the other way
+    server["trip"]["ABAC-66"] = answer
+    r = web.get("/api/bus", params={"regno": "ABAC-66", "vehicle_id": 1605}).json()
+    assert r["route"]["direction_route_id"] == 4519 and "route of its trip" in r["route"]["direction_basis"]
+    answer["RouteDetails"][0]["routeno"] = "71/1sh-D"
+    r = web.get("/api/bus", params={"regno": "ABAC-66", "vehicle_id": 1605}).json()
+    assert r["route"]["direction_route_id"] == 4508
+    # and a bus without a trip still uses the nearest line, and says it is a guess
+    server["trip"]["ABAC-66"] = bus_trip_answer(
+        "ABAC-66", lat=mid[0], lon=mid[1], with_trip=False, gps="26-12-2026 11:59:30"
+    )
+    backend.fleet.record([("71/1sh", "ABAC-66", 1605)], "route", when="2026-12-24T09:00:00+05:30")
+    r = web.get("/api/bus", params={"regno": "ABAC-66", "vehicle_id": 1605}).json()
+    assert "nearest" in r["route"]["direction_basis"]
+
+
+def test_a_parked_bus_stays_in_the_seen_before_list_but_with_the_position_from_its_bus_page(web, server, backend):
+    from datetime import timedelta
+
+    backend.clock = time.time
+    real = datetime.now(IST)
+    stamp = lambda secs: (real - timedelta(seconds=secs)).strftime("%d-%m-%Y %H:%M:%S")  # noqa: E731
+    backend.fleet.record([("71/1sh", "ABAC-66", 1605)], "route", when="2026-12-24T09:00:00+05:30")
+    server["trip"]["ABAC-66"] = bus_trip_answer("ABAC-66", lat=23.2, lon=72.9, with_trip=False, gps=stamp(600))
+    web.post("/api/route/check", params={"route": "71/1sh", "regno": "ABAC-66"})
+    server["trip"]["ABAC-66"] = bus_trip_answer("ABAC-66", lat=23.2005, lon=72.9005, with_trip=False, gps=stamp(30))
+    web.get("/api/bus", params={"regno": "ABAC-66", "vehicle_id": 1605})
+    m = web.get("/api/route", params={"route": "71/1sh", "max_age_s": 300}).json()["missing"][0]
+    assert m["regno"] == "ABAC-66" and m["checked"]["lat"] == 23.2005 and m["spot"]["lat"] == 23.2005
+    assert 28 <= m["spot"]["age_s"] <= 34
+
+
+def test_a_bus_on_a_short_trip_variant_joins_the_direction_of_the_same_letter(web, server, backend):
+    # CHR-13: its trip is 71/1sh-D-GV (Gandhinagar University to Vadaj). The route list asks route 4508 and does not
+    # show it, but the short trip runs down the same road: it belongs in the down list, and says it is a short trip.
+    backend.fleet.record([("71/1sh", "ABAC-66", 1605)], "route", when="2026-12-24T09:00:00+05:30")
+    web.get("/api/route", params={"route": "71/1sh", "line": True})
+    down = web.get("/api/route", params={"route": "71/1sh", "line": True}).json()["directions"][0]
+    mid = down["line"][120]
+    answer = bus_trip_answer("ABAC-66", lat=mid[0], lon=mid[1], with_trip=True, gps="26-12-2026 11:59:30")
+    answer["RouteDetails"][0]["routeno"] = "71/1sh-D-GV"
+    server["trip"]["ABAC-66"] = answer
+    page = web.get("/api/bus", params={"regno": "ABAC-66", "vehicle_id": 1605}).json()  # also records a check
+    assert page["route"]["direction_route_id"] == 4508 and page["route"]["short_trip_to"] == "Vadaj"
+    assert "short trip to Vadaj" in page["route"]["direction_basis"]
+    r = web.get("/api/route", params={"route": "71/1sh", "max_age_s": 300}).json()
+    listed = [b for b in r["directions"][0]["buses"] if b["regno"] == "ABAC-66"]
+    assert len(listed) == 1 and listed[0]["via_check"] and listed[0]["short_trip"] == "Vadaj"
+    assert listed[0]["trip_route_no"] == "71/1sh-D-GV" and all(m["regno"] != "ABAC-66" for m in r["missing"])
+    # the up variant goes to the up list
+    answer["RouteDetails"][0]["routeno"] = "71/1sh-U-VG"
+    web.get("/api/bus", params={"regno": "ABAC-66", "vehicle_id": 1605})
+    r = web.get("/api/route", params={"route": "71/1sh", "max_age_s": 300}).json()
+    assert [b["regno"] for b in r["directions"][1]["buses"] if b["regno"] == "ABAC-66"] == ["ABAC-66"]
+    # a trip on another base route (71/1 is not 71/1sh) is not taken for this one
+    answer["RouteDetails"][0]["routeno"] = "71/1-D"
+    web.get("/api/bus", params={"regno": "ABAC-66", "vehicle_id": 1605})
+    r = web.get("/api/route", params={"route": "71/1sh", "max_age_s": 300}).json()
+    assert not any(b["regno"] == "ABAC-66" for d in r["directions"] for b in d["buses"])

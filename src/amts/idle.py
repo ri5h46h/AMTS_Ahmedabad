@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from amts.api import IST, AmtsClient, Direction, age_seconds, parse_bus_trip
+from amts.api import IST, AmtsClient, Direction, TooBusy, age_seconds, parse_bus_trip
 from amts.fleet import Assumed, Fleet, log_idle
 from amts.geo import ON_ROUTE_M, Leg, Progress, distance_m
 
@@ -241,6 +241,8 @@ def check_bus(
         return IdleResult(regno, started, error="no vehicle ID known for this plate")
     try:
         trip = parse_bus_trip(client.vehicle_trip(vehicle_id, regno).require_ok())
+    except TooBusy:
+        raise  # not asked at all (the dashboard's shared budget is used up): that is not "this bus gave a bad answer"
     except Exception as exc:  # one bad answer must not stop the rest of the checks
         return IdleResult(regno, started, error=str(exc))
     now = now or datetime.now(IST)

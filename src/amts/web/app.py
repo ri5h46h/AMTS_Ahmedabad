@@ -15,22 +15,41 @@ All the work is done in service.py, collect_service.py and history.py. This file
 from __future__ import annotations
 
 import os
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import FastAPI, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from amts.api import TooBusy
 from amts.collector import DEFAULT_GAP_S, MAX_GAP_S, MIN_ACTIVE_S, MIN_GAP_S
 from amts.lane import IDLE_MAX_BUSES
+from amts.web.auth import COOKIE_PLAIN, COOKIE_SECURE, SESSION_S, AuthError, AuthStore
+from amts.web.guard import GuardMiddleware, client_ip
 from amts.web.history import valid_day
+from amts.web.limits import MAX_PASSWORD_HINT, Limiter, Limits, describe, load_limits
 from amts.web.service import Backend, BadRequest, NotFound, WebError
 
 STATIC = Path(__file__).parent / "static"
+
+
+def safe_next(target: str) -> str:
+    """Where to go after signing in: only a path on this server, never another address."""
+    if (
+        target.startswith("/")
+        and not target.startswith("//")
+        and "\\" not in target
+        and ":" not in target.split("?")[0]
+    ):
+        return target
+    return "/"
+
+
 AREA = (22.5, 23.8, 72.0, 73.2)  # lat min, lat max, lon min, lon max: the same box the collector uses
 
 DESCRIPTION = """
@@ -53,7 +72,18 @@ TAGS = [
     {"name": "fleet", "description": "Today's buses as the collector saved them (reads a file, asks nobody)."},
     {"name": "history", "description": "Saved days: numbers by hour and route, one bus's trail, file download."},
     {"name": "collector", "description": "The collector switch and its numbers."},
+    {"name": "account", "description": "Sign in, sign out, change your own password, who am I."},
 ]
+
+
+class LoginBody(BaseModel):
+    name: str = Field(max_length=64)
+    password: str = Field(max_length=MAX_PASSWORD_HINT)
+
+
+class PasswordBody(BaseModel):
+    current: str = Field(max_length=MAX_PASSWORD_HINT)
+    new: str = Field(max_length=MAX_PASSWORD_HINT)
 
 
 class CollectorStart(BaseModel):
@@ -83,8 +113,24 @@ class CollectorStart(BaseModel):
     }
 
 
-def create_app(backend: Backend | None = None, *, auto_refresh: bool | None = None) -> FastAPI:
-    """Make the app. Tests pass a ready backend; otherwise one is made at start-up (and closed at shutdown)."""
+def create_app(
+    backend: Backend | None = None,
+    *,
+    auto_refresh: bool | None = None,
+    require_login: bool | None = None,
+    limits: Limits | None = None,
+    clock: Callable[[], float] = time.time,
+) -> FastAPI:
+    """Make the app. Tests pass a ready backend; otherwise one is made at start-up (and closed at shutdown).
+
+    Login: required when an account exists (data/users.db) or `require_login` / AMTS_REQUIRE_LOGIN is set; with no
+    accounts and neither set it is open, as it was before login existed (see guard.py).
+    """
+    login_forced = (
+        require_login
+        if require_login is not None
+        else os.environ.get("AMTS_REQUIRE_LOGIN", "").strip().lower() in ("1", "true", "yes", "on")
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -93,10 +139,20 @@ def create_app(backend: Backend | None = None, *, auto_refresh: bool | None = No
         else:
             refresh = auto_refresh if auto_refresh is not None else os.environ.get("AMTS_WEB_NO_REFRESH", "") == ""
             app.state.backend = Backend(auto_refresh=refresh)
+        be = app.state.backend
+        if limits is not None:
+            app.state.limits, app.state.limits_source = limits, {}
+        else:
+            app.state.limits, app.state.limits_source = load_limits(be.root)
+        app.state.auth = AuthStore(be.root, limits=app.state.limits, clock=clock)
+        app.state.limiter = be.limiter = Limiter(app.state.limits, clock=clock)
+        be.client.gate = app.state.limiter.gate  # the shared budget for viewers; admins and the collector pass freely
         try:
             yield
         finally:
-            app.state.backend.close()
+            be.client.gate = None
+            be.limiter = None
+            be.close()
 
     app = FastAPI(
         title="AMTS Ahmedabad bus dashboard",
@@ -106,12 +162,23 @@ def create_app(backend: Backend | None = None, *, auto_refresh: bool | None = No
         lifespan=lifespan,
     )
 
+    app.add_middleware(GuardMiddleware, require_login=login_forced)
+
     def b(request: Request) -> Backend:
         return request.app.state.backend
 
     @app.exception_handler(WebError)
     async def web_error(_request: Request, exc: WebError) -> JSONResponse:
         return JSONResponse({"detail": str(exc)}, status_code=exc.status)
+
+    @app.exception_handler(TooBusy)
+    async def too_busy(_request: Request, exc: TooBusy) -> JSONResponse:
+        wait = max(1, round(exc.retry_after_s))
+        return JSONResponse(
+            {"detail": str(exc), "busy": True, "retry_after_s": wait},
+            status_code=429,
+            headers={"Retry-After": str(wait)},
+        )
 
     # ------------------------------------------------------------------ pages
 
@@ -123,7 +190,89 @@ def create_app(backend: Backend | None = None, *, auto_refresh: bool | None = No
     def page_collector() -> FileResponse:
         return FileResponse(STATIC / "collector.html", headers={"Cache-Control": "no-cache"})
 
+    @app.get("/login", include_in_schema=False)
+    def page_login(request: Request, next: str = "") -> Response:
+        if not request.state.required or request.state.user is not None:
+            return RedirectResponse(safe_next(next), status_code=303)
+        return FileResponse(STATIC / "login.html", headers={"Cache-Control": "no-store"})
+
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+    # ------------------------------------------------------------------ account
+
+    def cookie_name(request: Request) -> str:
+        return COOKIE_SECURE if request.url.scheme == "https" else COOKIE_PLAIN
+
+    @app.get("/api/auth/me", tags=["account"], summary="Who am I? (open to everybody; says whether login is needed)")
+    def auth_me(request: Request) -> dict[str, Any]:
+        user = request.state.user
+        required = bool(request.state.required)
+        return {
+            "required": required,
+            "authenticated": user is not None or not required,
+            "name": user.name if user else None,
+            "role": user.role if user else ("admin" if not required else None),
+            "no_accounts": required and not request.app.state.auth.has_users(),
+        }
+
+    @app.post("/api/auth/login", tags=["account"], summary="Sign in with a name and a password")
+    def auth_login(request: Request, body: LoginBody) -> JSONResponse:
+        store: AuthStore = request.app.state.auth
+        ip = client_ip(request.scope)
+        result = store.verify_login(body.name, body.password, ip)
+        if result.user is None and result.blocked_s > 0:
+            wait = max(1, round(result.blocked_s))
+            mins = max(1, round(wait / 60))
+            return JSONResponse(
+                {
+                    "detail": f"Too many wrong passwords. Try again in {mins} minute{'s' if mins != 1 else ''}.",
+                    "blocked": True,
+                    "retry_after_s": wait,
+                },
+                status_code=429,
+                headers={"Retry-After": str(wait)},
+            )
+        if result.user is None:
+            return JSONResponse({"detail": "Wrong name or password."}, status_code=401)
+        token = store.new_session(result.user, ip, request.headers.get("user-agent", ""))
+        response = JSONResponse({"name": result.user.name, "role": result.user.role})
+        response.set_cookie(
+            cookie_name(request), token, max_age=SESSION_S, path="/", httponly=True, samesite="lax",
+            secure=request.url.scheme == "https",
+        )  # fmt: skip
+        return response
+
+    @app.post("/api/auth/logout", tags=["account"], summary="Sign out (this device only)")
+    def auth_logout(request: Request) -> JSONResponse:
+        request.app.state.auth.end_session(request.state.token if hasattr(request.state, "token") else None)
+        response = JSONResponse({"ok": True})
+        for name in (COOKIE_PLAIN, COOKIE_SECURE):
+            response.delete_cookie(name, path="/")
+        return response
+
+    @app.post(
+        "/api/auth/password", tags=["account"], summary="Change your own password (your other devices are signed out)"
+    )
+    def auth_password(request: Request, body: PasswordBody) -> dict[str, Any]:
+        user = request.state.user
+        if user is None:
+            raise BadRequest("There is no account to change: the dashboard is open because no account exists yet.")
+        try:
+            request.app.state.auth.change_own_password(user, body.current, body.new, keep_token=request.state.token)
+        except AuthError as exc:
+            raise BadRequest(str(exc)) from exc
+        return {"ok": True}
+
+    @app.get(
+        "/api/limits",
+        tags=["account"],
+        summary="The request limits in force (admin only). Change them in data/limits.json",
+    )
+    def limits_in_force(request: Request) -> dict[str, Any]:
+        return {
+            "limits": describe(request.app.state.limits, request.app.state.limits_source),
+            "file": "data/limits.json",
+        }
 
     # ------------------------------------------------------------------ overview
 

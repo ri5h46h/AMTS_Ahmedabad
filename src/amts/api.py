@@ -55,6 +55,14 @@ USER_AGENT = "amts-research/0.1 (student research; https://github.com/ri5h46h/AM
 IST = ZoneInfo("Asia/Kolkata")
 
 
+class TooBusy(Exception):
+    """A request to AMC was NOT sent because a limit said wait (see amts/web/limits.py). Nothing went to the server."""
+
+    def __init__(self, message: str, retry_after_s: float = 5.0):
+        super().__init__(message)
+        self.retry_after_s = retry_after_s
+
+
 class ApiError(Exception):
     """The server answered, but not with something we can use."""
 
@@ -213,6 +221,9 @@ class AmtsClient:
         self._sleep = sleep
         self._clock = clock
         self._last_at: float | None = None
+        # Optional: called before every request. It may raise TooBusy to stop the request (the dashboard uses it to
+        # keep signed-in viewers within a shared budget; the collector and admins are never stopped by it).
+        self.gate: Callable[[], None] | None = None
         # simple counters, for screens that show how much we have asked the server
         self.requests_sent = 0
         self.bytes_received = 0
@@ -235,6 +246,8 @@ class AmtsClient:
         self.close()
 
     def _request(self, method: str, url: str, **kwargs: Any) -> Envelope:
+        if self.gate is not None:
+            self.gate()
         with self._lock:
             attempt = 0
             while True:

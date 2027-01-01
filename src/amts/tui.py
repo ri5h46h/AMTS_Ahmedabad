@@ -1642,10 +1642,21 @@ def main(argv: list[str] | None = None, *, client: AmtsClient | None = None, mas
     parser.add_argument(
         "command",
         nargs="?",
-        choices=["refresh", "status", "fleet", "collect", "web"],
+        choices=["refresh", "status", "fleet", "collect", "web", "user", "limits"],
         help="refresh: download saved lists; status: check endpoints; fleet: print the buses seen on each route; "
         "collect: visit every route and save positions (see amts collect --help); "
-        "web: the web dashboard and API (see amts web --help)",
+        "web: the web dashboard and API (see amts web --help); "
+        "user: accounts for the dashboard login (amts user add NAME / list / passwd / role / disable / enable / "
+        "signout / remove / unlock); limits: list the request limits of the dashboard",
+    )
+    parser.add_argument(
+        "rest", nargs="*", help="with 'user': the action and the account name, for example: add rishabh"
+    )
+    parser.add_argument("--role", choices=["admin", "viewer"], help="with 'user add': the role (default viewer)")
+    parser.add_argument(
+        "--require-login",
+        action="store_true",
+        help="with 'web': ask for a sign-in even when no account exists yet (then nobody gets in until one is made)",
     )
     parser.add_argument("--host", default="127.0.0.1", help="with 'web': address to listen on (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000, help="with 'web': port (default 8000)")
@@ -1705,6 +1716,14 @@ def main(argv: list[str] | None = None, *, client: AmtsClient | None = None, mas
         from amts.web.run import run_web
 
         return run_web(args)
+    if args.command == "user":
+        from amts.web.users_cli import run_user
+
+        return run_user(args.rest, args.role)
+    if args.command == "limits":
+        from amts.web.users_cli import run_limits
+
+        return run_limits()
 
     own_client = client is None
     # The collector backs off by itself, so its client must not retry on top of that (3 requests per failure).

@@ -240,7 +240,9 @@ function drawBuses() {
     }
   });
   for (const m of R.data.missing) {
-    const sp = m.checked && m.checked.lat != null ? { lat: m.checked.lat, lon: m.checked.lon, age_s: m.checked.gps_age_s } : m.spot;
+    // m.spot is the NEWEST position we have (a check, a bus page, the collector's file) with its age counted now;
+    // a check's own gps_age_s is the age at the time of the check, so it is not used for the bubble
+    const sp = m.spot || (m.checked && m.checked.lat != null ? { lat: m.checked.lat, lon: m.checked.lon, age_s: m.checked.gps_age_s } : null);
     if (!sp) continue;
     add(m.regno, sp.lat, sp.lon, sp.age_s, { notrip: true, mark: "?", sel: m.regno === S.selected, old: (sp.age_s ?? 0) > 600 }, "seen on this route before, no trip now");
   }
@@ -383,7 +385,9 @@ function renderRoute() {
       const p = b.progress;
       out.push(h("div", { class: "brow" + (b.regno === S.selected ? " sel" : ""), onclick: () => openBus(b.regno) },
         h("div", {}, h("span", { class: "v" }, b.regno), " ", b.service ? h("span", { class: "dim" }, b.service) : null,
-          b.assumed ? h("span", { class: "chip assumed", "data-tip": `AMC gives this bus no trip. Our code worked out from its GPS points that it is moving along this route towards ${dir.to || "the end"} (${b.assumed_basis || "movement along the line"}). This is an assumption, not AMC data.` }, "assumed") : null),
+          b.assumed ? h("span", { class: "chip assumed", "data-tip": `AMC gives this bus no trip. Our code worked out from its GPS points that it is moving along this route towards ${dir.to || "the end"} (${b.assumed_basis || "movement along the line"}). This is an assumption, not AMC data.` }, "assumed") : null,
+          b.via_check ? h("span", { class: "chip", "data-tip": `AMC's route list does not show this bus, but asking about this bus says it has a trip now: ${b.trip_route_no || "this route"}${b.short_trip ? ", a short trip to " + b.short_trip + " that runs along this direction" : ""}. This is AMC data, found by a check of this one bus.` }, "via check") : null,
+          b.short_trip ? h("span", { class: "dim" }, ` short trip to ${b.short_trip}`) : null),
         h("div", { class: "e" }, p ? `${Math.round(p.pct)} %` : "", " ", ageChip(b.age_s)),
         h("div", { class: "m", style: { gridColumn: "1 / -1" } }, nextText(b) || "no position on the line"),
         p ? h("div", { class: "pbar" + (i ? " b" : "") + (b.assumed ? " assumed" : "") }, h("i", { style: { width: Math.max(2, Math.min(100, p.pct)) + "%" } })) : null));
@@ -449,7 +453,7 @@ async function runCheck(route, regno) {
 
 setInterval(async () => {
   const A = S.auto;
-  if (!A.on || A.running || document.hidden || S.checking || Date.now() < A.next) return;
+  if (!A.on || A.running || document.hidden || S.checking || apiBusy() || Date.now() < A.next) return;
   if (S.view !== "route" || !S.route || !$("#pane-buses").classList.contains("active")) return;
   const base = S.route.base, w = pickDue(S.route.data);
   if (!w) { A.next = Date.now() + 3000; return; }
@@ -484,7 +488,10 @@ function missingRow(route, m) {
   const c = m.checked;
   if (c) {
     if (c.error) lines.push(h("span", { class: "chip bad" }, "check failed"), ` ${c.error}`);
-    else if (c.assessment) lines.push(h("span", { class: "state " + c.assessment.state.replace(/\s+/g, "-") }, c.assessment.state), ` ${c.assessment.text}`, h("div", { class: "dim" }, "our guess from GPS, not AMC data"));
+    else if (c.assessment) {
+      lines.push(h("span", { class: "state " + c.assessment.state.replace(/\s+/g, "-") }, c.assessment.state), ` ${c.assessment.text}`);
+      if (c.assessment.state !== "on trip" && c.assessment.state !== "no gps") lines.push(h("div", { class: "dim" }, "our guess from GPS, not AMC data"));   // "has a trip" is AMC's own statement
+    }
     else lines.push(h("span", { class: "state " + (c.has_trip ? "has-trip" : "") }, c.has_trip ? "has a trip now" : "no trip"), ` ${c.note || ""}`);
   } else if (m.assumed) {
     lines.push(h("span", { class: "dim" }, `our guess: ${m.assumed.state}${m.assumed.pct != null ? ", " + Math.round(m.assumed.pct) + " %" : ""} to ${m.assumed.to || "?"}`));
@@ -576,7 +583,8 @@ function renderBus() {
   if (t) {
     if (t.has_trip) {
       out.push(kv([
-        ["Route", `${t.route_no}${t.route_name ? " \u00B7 " + t.route_name : ""}`],
+        ["Route", `${t.route_no}${t.route_name ? " \u00B7 AMC names this trip: " + t.route_name : ""}`],
+        ["Trip ends at", t.stops.length ? t.stops[t.stops.length - 1].name : ""],
         ["Status", t.status], ["Service", t.service],
         ["GPS updated", t.updated ? h("span", {}, fmtClock(t.updated), " ", ageChip(t.age_s)) : ""],
         ["Where", t.location], ["Last stop", t.prev_stop], ["Next stop", t.next_stop],
@@ -607,6 +615,7 @@ function renderBus() {
     if (r.along) {
       out.push(kv([
         ["Direction", r.direction_to ? `to ${r.direction_to}` : ""],
+        ["Direction from", r.direction_basis || ""],
         ["Along the line", `${Math.round(r.along.pct)} %  (${r.along.state})`],
         ["Next stop", r.along.next_stop ? `${r.along.next_stop}${r.along.to_next_m != null ? " \u00B7 " + fmtMeters(r.along.to_next_m) : ""}` : ""],
         ["From the line", r.along.on_route ? "on the line" : `${fmtMeters(r.along.off_m)} away`],
@@ -665,7 +674,7 @@ stepper($("#refsw"), {
 });
 let lastAuto = Date.now();
 setInterval(async () => {
-  if (document.hidden || Date.now() - lastAuto < S.refreshS * 1000) return;
+  if (document.hidden || apiBusy() || Date.now() - lastAuto < S.refreshS * 1000) return;
   if (!$("#pane-buses").classList.contains("active")) return;
   lastAuto = Date.now();
   if (S.checking) return;

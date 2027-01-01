@@ -10,6 +10,11 @@
   root.setAttribute("data-theme", dark ? "dark" : "light");
   root.setAttribute("data-pref", pref);
 
+  // the role of the person who signed in (account.js sets it for real; this only avoids a flash of admin-only buttons)
+  var role = "";
+  try { role = localStorage.getItem("amts-role") || ""; } catch (e) {}
+  if (role === "viewer" || role === "admin") root.setAttribute("data-role", role);
+
   var layout = "auto";
   try { layout = localStorage.getItem("amts-layout") || "auto"; } catch (e) {}
   if (layout !== "phone" && layout !== "desktop") layout = "auto";

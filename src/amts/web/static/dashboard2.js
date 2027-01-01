@@ -91,7 +91,7 @@ function renderFleet() {
   if (rows.length > shown.length) out.push(h("p", { class: "hint" }, `Showing ${shown.length} of ${rows.length}. Use the filter to narrow it.`));
   fview.replaceChildren(...out);
 }
-setInterval(() => { if (activeTab === "fleet" && !document.hidden) loadFleet(); }, 15000);
+setInterval(() => { if (activeTab === "fleet" && !document.hidden && !apiBusy()) loadFleet(); }, 15000);
 
 /* ------------------------------------------------------------------ Stop board */
 const sview = $("#sview");
@@ -174,7 +174,7 @@ async function loadHistoryDay(day) {
         h("div", { class: "tile" }, h("div", { class: "k" }, "Answer time"), h("div", { class: "v" }, hl.avg_seconds != null ? hl.avg_seconds + " s" : "-"), h("div", { class: "s" }, hl.max_seconds != null ? `slowest ${hl.max_seconds} s` : "")),
         h("div", { class: "tile" }, h("div", { class: "k" }, "Downloaded"), h("div", { class: "v" }, hl.megabytes + " MB"))));
     }
-    const dl = (kind, label) => h("a", { class: "btn sm", href: `/api/history/download?kind=${kind}&day=${day}`, style: { textDecoration: "none", display: "inline-block" } }, label);
+    const dl = (kind, label) => h("a", { class: "btn sm adminonly", href: `/api/history/download?kind=${kind}&day=${day}`, style: { textDecoration: "none", display: "inline-block" } }, label);
     out.push(h("div", { class: "row", style: { marginTop: "12px" } }, dl("positions", "Download positions (.csv.gz)"), hl ? dl("health", "Download request log (.csv.gz)") : null));
     const bus = h("input", { type: "text", placeholder: "Bus plate, e.g. ABAC-66", style: { flex: "1" } });
     const go = () => bus.value.trim() && drawTrail(bus.value.trim(), day);

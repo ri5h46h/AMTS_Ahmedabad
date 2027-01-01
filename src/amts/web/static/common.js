@@ -33,6 +33,12 @@ class ApiProblem extends Error {
   constructor(message, status) { super(message); this.status = status; }
 }
 
+/* "busy": the server said 429 (too many requests, or the shared AMC budget is used up). Until the time it named has
+   passed the automatic refresh and auto-check stay quiet, so the page does not keep asking and make it worse. */
+let busyUntil = 0;
+const apiBusy = () => Date.now() < busyUntil;
+let leaving = false;
+
 async function api(path, { method = "GET", params = null, body = null } = {}) {
   let url = path;
   if (params) {
@@ -49,6 +55,14 @@ async function api(path, { method = "GET", params = null, body = null } = {}) {
   }
   let data = null;
   try { data = await res.json(); } catch (e) { /* not JSON */ }
+  if (res.status === 401 && !leaving) {   // the session ended (or was ended from the terminal): back to the sign-in page
+    leaving = true;
+    location.href = "/login?next=" + encodeURIComponent(location.pathname);
+  }
+  if (res.status === 429) {
+    const wait = Number((data && data.retry_after_s) || res.headers.get("Retry-After")) || 15;
+    busyUntil = Math.max(busyUntil, Date.now() + wait * 1000);
+  }
   if (!res.ok) {
     let msg = data && data.detail ? data.detail : `HTTP ${res.status}`;
     if (Array.isArray(msg)) msg = msg.map((m) => m.msg).join("; ");

@@ -11,6 +11,7 @@ What it never does: ask the server for more than the page needs, ask again while
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -26,6 +27,7 @@ from amts.api import (
     BusTrip,
     Direction,
     RouteLive,
+    TooBusy,
     age_seconds,
     parse_board,
     parse_bus_trip,
@@ -35,7 +37,7 @@ from amts.collector import RouteGroup, build_groups, natural_key
 from amts.fleet import Fleet, base_route_no, plate_key, record_live_route
 from amts.fleetdata import COLLECTOR_STOPPED_S, FleetBus, PositionFeed
 from amts.geo import ON_ROUTE_M, Leg, Progress
-from amts.idle import MAX_CHECK, STALE_S, IdleResult, assess, check_bus, judge_motion
+from amts.idle import MAX_CHECK, STALE_S, Assessment, IdleResult, assess, check_bus, judge_motion
 from amts.masters import MASTER_CALLS, Masters, Shapes, age_text
 from amts.status import Check, check_all
 from amts.web.history import History
@@ -109,6 +111,8 @@ class Backend:
         self._views: dict[str, CachedView] = {}
         self._route_locks: dict[str, threading.Lock] = {}
         self._boards: dict[int, tuple[float, dict[str, Any]]] = {}
+        self._shared: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}  # answers viewers share (see limits.py)
+        self.limiter: Any = None  # set by the web app when login is on (amts/web/limits.py); None = no limits
         self._lock = threading.RLock()
         self._feed_lock = threading.Lock()
         self._groups_for: list[dict[str, Any]] | None = None
@@ -275,6 +279,10 @@ class Backend:
                 return hit
             try:
                 view = parse_route_live(self.client.route_tracking(g.route_id).require_ok())
+            except TooBusy:
+                if hit is not None:
+                    return hit  # the shared budget is used up: the last answer, with its age, beats an error
+                raise
             except ApiError as exc:
                 raise Upstream(str(exc)) from exc
             except Exception as exc:
@@ -302,6 +310,8 @@ class Backend:
                 with self._lock:
                     self.legs[rid] = leg
                     self.leg_errors.pop(rid, None)
+            except TooBusy:
+                continue  # not asked (busy): try again next time, do not remember it as a failure
             except Exception as exc:
                 with self._lock:
                     self.leg_errors[rid] = (self.clock(), str(exc))
@@ -349,9 +359,16 @@ class Backend:
         direction, goes into that direction's bus list, marked `assumed`. Everything else stays in `missing`: buses
         moving away from the line, parked buses, buses halted at a route end (their trip is over), silent GPS."""
         by_id = {d["route_id"]: d for d in directions if d["route_id"] is not None}
+        by_name = {}
+        for rid in by_id:  # "71/1sh-D" -> that direction, to match a trip that names its route
+            row = self.masters.find_route(rid)
+            if row and row.get("strRouteNo"):
+                by_name[_rn(row["strRouteNo"])] = by_id[rid]
         rest = []
         for m in missing:
             c = m.get("checked")
+            if c and self._promote_on_trip(m, c, by_name, now):
+                continue
             a = c.get("assessment") if c else None
             d = by_id.get(a.get("direction_route_id")) if a else None
             fresh = False
@@ -386,13 +403,60 @@ class Backend:
             )
         return rest
 
+    def _promote_on_trip(
+        self, m: dict[str, Any], c: dict[str, Any], by_name: dict[str, dict[str, Any]], now: float
+    ) -> bool:
+        """A recent check said this bus HAS A TRIP on one of this route's directions (for example "71/1sh-D"), although
+        the route list does not show it (the two AMC answers do not always agree at the same moment). That is AMC's own
+        statement, not our guess, so the bus goes into that direction's list, marked `via_check` (not `assumed`)."""
+        if not c.get("has_trip") or c.get("error") or c.get("lat") is None or c.get("lon") is None:
+            return False
+        d, exact = _match_trip_route(c.get("trip_route_no"), by_name)
+        if d is None:
+            return False  # a trip on some other route: it stays in "seen before", where the row says so
+        try:
+            if now - datetime.fromisoformat(c["checked_at"]).timestamp() > ASSUME_FRESH_S:
+                return False
+        except (KeyError, ValueError, TypeError):
+            return False
+        age = c["gps_age_s"]
+        if c.get("gps_time"):
+            try:
+                age = round(max(0.0, now - datetime.fromisoformat(c["gps_time"]).timestamp()))
+            except ValueError:
+                pass
+        leg = self.legs.get(d["route_id"])
+        p = leg.progress(c["lat"], c["lon"]) if leg is not None and leg.ok else None
+        d["buses"].append(
+            {
+                "regno": m["regno"], "vehicle_id": m["vehicle_id"], "lat": c["lat"], "lon": c["lon"],
+                "heading": c["heading"], "gps_time": c.get("gps_time"), "age_s": age, "service": "",
+                "trip_start": None, "progress": progress_json(p), "heading_fits": leg.heading_fits(p, c["heading"]) if p is not None and leg is not None else None,
+                "assumed": False, "via_check": True, "trip_route_no": c["trip_route_no"], "checked_at": c["checked_at"],
+                "short_trip": "" if exact else self._variant_to(c["trip_route_no"]),
+            }
+        )  # fmt: skip
+        return True
+
+    def _variant_to(self, trip_route_no: str) -> str:
+        """Where a route variant ends, for example 71/1sh-D-GV -> "Vadaj" (from the saved route list)."""
+        self._load_groups()
+        want = _rn(trip_route_no)
+        for items in self._variants.values():
+            for v in items:
+                if _rn(v["route_no"]) == want:
+                    return v["to"]
+        return ""
+
     def _watch_list(self, directions: list[dict[str, Any]], missing: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """The buses the page's automatic check looks after (same idea as the explorer): the assumed ones first, then
         the buses seen here most recently. At most MAX_CHECK. `checked_at` lets the page pick who is due."""
         out = []
         for d in directions:
             for b in d["buses"]:
-                if b.get("assumed"):
+                if b.get("assumed") or b.get(
+                    "via_check"
+                ):  # both are looked at again after a minute (the page's `assumed` flag)
                     out.append(
                         {
                             "regno": b["regno"],
@@ -479,7 +543,32 @@ class Backend:
 
     # ---- checking one bus that the route does not list (the explorer's key i) ----
 
+    def _share_s(self, what: str) -> float:
+        lim = self.limiter
+        return lim.share_s(what) if lim is not None else 0.0
+
+    def _shared_answer(self, key: tuple[Any, ...], what: str, make: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        """Viewers who ask about the same bus within a few seconds get one answer (the limit is in limits.py).
+        Admins and the collector are never served a shared answer: they always get a fresh one."""
+        ttl = self._share_s(what)
+        if ttl <= 0:
+            return make()
+        with self._lock:
+            hit = self._shared.get(key)
+        if hit is not None and self.clock() - hit[0] <= ttl:
+            return hit[1]
+        out = make()
+        with self._lock:
+            self._shared[key] = (self.clock(), out)
+            if len(self._shared) > 400:
+                for k in sorted(self._shared, key=lambda k: self._shared[k][0])[:200]:
+                    del self._shared[k]
+        return out
+
     def check_missing(self, base: str, regno: str) -> dict[str, Any]:
+        return self._shared_answer(("check", base, plate_key(regno)), "bus", lambda: self._check_missing(base, regno))
+
+    def _check_missing(self, base: str, regno: str) -> dict[str, Any]:
         """Ask about ONE bus of this route that route tracking does not list, say what it seems to be doing."""
         cached = self.live_view(base, ROUTE_FOR_BUS_S)
         view = cached.view
@@ -639,6 +728,13 @@ class Backend:
         }
 
     def bus(self, regno: str, vehicle_id: int | None = None, *, ask: bool = True) -> dict[str, Any]:
+        if not ask:
+            return self._bus(regno, vehicle_id, ask=False)
+        return self._shared_answer(
+            ("bus", plate_key(regno.strip()), vehicle_id), "bus", lambda: self._bus(regno, vehicle_id, ask=True)
+        )
+
+    def _bus(self, regno: str, vehicle_id: int | None = None, *, ask: bool = True) -> dict[str, Any]:
         """One bus: what the server says now (one request) plus everything saved about it, and where to draw it."""
         regno = regno.strip()
         if not regno:
@@ -649,6 +745,8 @@ class Backend:
         if ask and vid is not None:
             try:
                 trip = parse_bus_trip(self.client.vehicle_trip(vid, regno).require_ok())
+            except TooBusy:
+                raise
             except ApiError as exc:
                 problem = str(exc)
             except Exception as exc:
@@ -670,11 +768,16 @@ class Backend:
                 cached = self.live_view(base, ROUTE_FOR_BUS_S)
                 self.ensure_legs(cached.view)
                 if spot is not None:
-                    idx = self._pick_direction(cached.view, regno, spot)
+                    idx, basis = self._pick_direction(
+                        cached.view, regno, spot, trip.route_no if trip is not None and trip.has_trip else ""
+                    )
                     if idx is not None:
                         d = cached.view.directions[idx]
                         route["direction_route_id"] = d.route_id
                         route["direction_to"] = d.to
+                        route["direction_basis"] = basis
+                        if trip is not None and trip.has_trip and "short trip" in basis:
+                            route["short_trip_to"] = self._variant_to(trip.route_no)
                         leg = self._leg_of(d)
                         p = leg.progress(spot["lat"], spot["lon"]) if leg else None
                         if p is not None:
@@ -687,8 +790,10 @@ class Backend:
                         and trip.updated
                     ):
                         assessment = self._assess(trip, regno, cached.view)
-            except WebError as exc:
+            except (WebError, TooBusy) as exc:
                 route["note"] = f"route line not available: {exc}"
+        if trip is not None:
+            self._note_check(trip, regno, assessment)
         return {
             "regno": (trip.number if trip and trip.number else regno),
             "vehicle_id": vid,
@@ -701,6 +806,33 @@ class Backend:
             "assessment": assessment,
             "saved": saved,
         }
+
+    def _note_check(self, trip: BusTrip, regno: str, assessment: dict[str, Any] | None) -> None:
+        """A bus page that has just asked AMC about a bus is also a check of that bus. Without this the route list
+        ("seen before") goes on showing the older position and age of an earlier check, and the map bubble jumps back."""
+        if trip.lat is None or trip.lon is None:
+            return
+        gps_age = age_seconds(trip.updated, self.now())
+        if trip.has_trip:
+            assessment = assessment_json(Assessment("on trip", f"has a trip now: {trip.route_no or 'route not named'}"))
+        out = {
+            "regno": trip.number or regno,
+            "error": "",
+            "has_trip": trip.has_trip,
+            "trip_route_no": trip.route_no,
+            "gps_age_s": None if gps_age is None else round(gps_age),
+            "gps_time": iso(trip.updated) if trip.updated else None,
+            "lat": trip.lat,
+            "lon": trip.lon,
+            "heading": trip.heading,
+            "location": trip.location,
+            "assumed": None,
+            "note": "",
+            "checked_at": iso(datetime.fromtimestamp(time.time(), IST)),
+            "assessment": assessment,
+        }
+        with self._lock:
+            self.checks[plate_key(regno)] = out
 
     def _record_trip(self, trip: BusTrip, vid: int, regno: str) -> None:
         try:
@@ -730,13 +862,30 @@ class Backend:
         )  # fmt: skip
         return assessment_json(a)
 
-    def _pick_direction(self, view: RouteLive, regno: str, spot: dict[str, Any]) -> int | None:
-        """The direction that lists this bus now, else the one whose line it is nearest to."""
+    def _pick_direction(
+        self, view: RouteLive, regno: str, spot: dict[str, Any], trip_route_no: str = ""
+    ) -> tuple[int | None, str]:
+        """(direction index, why). The direction that lists this bus now; else the one that the bus's own trip names
+        (its route number, for example 71/1sh-D: the two directions run along the same road, so the nearest line
+        cannot tell them apart); else the one whose line it is nearest to."""
         key = plate_key(regno)
-        best: tuple[float, int] | None = None
         for i, d in enumerate(view.directions):
             if any(plate_key(b.number) == key for b in d.buses):
-                return i
+                return i, "the route list"
+        if trip_route_no:
+            names: dict[str, int] = {}
+            for i, d in enumerate(view.directions):
+                row = self.masters.find_route(d.route_id) if d.route_id is not None else None
+                if row and row.get("strRouteNo"):
+                    names[_rn(row["strRouteNo"])] = i
+            hit, exact = _match_trip_route(trip_route_no, names)
+            if hit is not None:
+                if exact:
+                    return hit, f"the route of its trip ({trip_route_no})"
+                to = self._variant_to(trip_route_no)
+                return hit, f"its trip {trip_route_no}, a short trip{' to ' + to if to else ''} on this direction"
+        best: tuple[float, int] | None = None
+        for i, d in enumerate(view.directions):
             leg = self._leg_of(d)
             if leg is None or not leg.ok:
                 continue
@@ -744,7 +893,9 @@ class Backend:
             score = p.off_m if p is not None else 1e12
             if best is None or score < best[0]:
                 best = (score, i)
-        return best[1] if best else (0 if view.directions else None)
+        if best:
+            return best[1], "the line it is nearest to (a guess)"
+        return (0, "no line to compare: the first direction") if view.directions else (None, "")
 
     # ------------------------------------------------------------------ stops
 
@@ -768,10 +919,15 @@ class Backend:
 
     def stop_board(self, station_id: int) -> dict[str, Any]:
         hit = self._boards.get(station_id)
-        if hit and self.clock() - hit[0] <= BOARD_FRESH_S:
+        fresh = max(BOARD_FRESH_S, self._share_s("board"))
+        if hit and self.clock() - hit[0] <= fresh:
             return hit[1]
         try:
             board = parse_board(self.client.station_eta(station_id).require_ok())
+        except TooBusy:
+            if hit:
+                return hit[1]  # busy: the last board we have (its fetched_at tells how old)
+            raise
         except ApiError as exc:
             raise Upstream(str(exc)) from exc
         try:
@@ -915,6 +1071,23 @@ def progress_json(p: Progress | None) -> dict[str, Any] | None:
         "arc_m": round(p.arc_m),
         "on_route": p.off_m <= ON_ROUTE_M,
     }
+
+
+def _rn(route_no: Any) -> str:
+    """A route number compared without case and spaces."""
+    return str(route_no or "").lower().replace(" ", "")
+
+
+def _match_trip_route(trip_route_no: Any, by_name: dict[str, Any]) -> tuple[Any, bool]:
+    """(item, exact). The trip's own route number first ("71/1sh-D"); else a short-working variant of the same base
+    and letter ("71/1sh-D-GV", Gandhinagar University to Vadaj) goes with the plain direction of that letter."""
+    name = _rn(trip_route_no)
+    if name in by_name:
+        return by_name[name], True
+    m = re.match(r"^(.*?)-([du])(?:-.+)?$", name)
+    if m and f"{m.group(1)}-{m.group(2)}" in by_name:
+        return by_name[f"{m.group(1)}-{m.group(2)}"], False
+    return None, False
 
 
 def trip_json(t: BusTrip | None, now: datetime) -> dict[str, Any] | None:

@@ -17,8 +17,8 @@
   <button id="menubtn" class="menubtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="hmenu"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
   <div class="hright" id="hmenu">
     <div id="pill"><i></i><span class="chip">checking</span></div>
-    <a class="navlink" href="/collector" data-tip="Save positions into data/ (a separate page; the switch is OFF until you turn it on)">Collector <i class="recdot" id="recdot" hidden></i></a>
-    <a class="navlink" href="/docs" target="_blank" rel="noopener" data-tip="Every endpoint, with a Try it out button">API docs</a>
+    <a class="navlink adminonly" href="/collector" data-tip="Save positions into data/ (a separate page; the switch is OFF until you turn it on)">Collector <i class="recdot" id="recdot" hidden></i></a>
+    <a class="navlink adminonly" href="/docs" target="_blank" rel="noopener" data-tip="Every endpoint, with a Try it out button">API docs</a>
   </div>
 </header>
 
@@ -30,7 +30,7 @@
       <button id="tab-fleet" data-tab="fleet"><i class="ti" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6"/></svg></i><span class="lg">Fleet today</span><span class="sh">Fleet</span></button>
       <button id="tab-board" data-tab="board"><i class="ti" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-6.2-5.3-6.2-10.2a6.2 6.2 0 1 1 12.4 0C18.2 15.7 12 21 12 21z"/><circle cx="12" cy="10.8" r="2.3"/></svg></i><span class="lg">Stop board</span><span class="sh">Stops</span></button>
       <button id="tab-history" data-tab="history"><i class="ti" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.2V12l3.2 2"/></svg></i><span class="lg">History</span><span class="sh">History</span></button>
-      <button id="tab-check" data-tab="check"><i class="ti" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.4-6 4.2 12 2.4-6H21"/></svg></i><span class="lg">API check</span><span class="sh">Check</span></button>
+      <button id="tab-check" class="adminonly" data-tab="check"><i class="ti" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.4-6 4.2 12 2.4-6H21"/></svg></i><span class="lg">API check</span><span class="sh">Check</span></button>
     </div>
 
     <section id="pane-buses" class="pane active">
@@ -72,6 +72,7 @@
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="/static/common.js"></script>
+<script src="/static/account.js"></script>
 <script src="/static/phone.js"></script>
 <script src="/static/dashboard.js"></script>
 <script src="/static/dashboard2.js"></script>

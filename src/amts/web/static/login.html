@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#b3202a">
+<meta name="robots" content="noindex">
+<link rel="icon" href="data:,">
+<script src="/static/theme-init.js"></script>
+<title>Sign in - AMTS dashboard</title>
+<link rel="stylesheet" href="/static/theme.css">
+</head>
+<body class="loginpage">
+<div class="logincard">
+  <h1><span class="logo">AMTS</span>Ahmedabad bus dashboard</h1>
+  <p class="hint" style="margin-top:0">Sign in to see the live buses.</p>
+  <form id="loginform" autocomplete="on">
+    <label class="f" for="lname">Name</label>
+    <input id="lname" name="username" type="text" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="64" required autofocus>
+    <label class="f" for="lpass">Password</label>
+    <input id="lpass" name="password" type="password" autocomplete="current-password" maxlength="400" required>
+    <div id="lmsg" class="loginmsg" role="alert" hidden></div>
+    <button id="lgo" class="btn primary" type="submit">Sign in</button>
+  </form>
+  <p id="lnone" class="hint" hidden>No account exists yet. On the computer that runs the dashboard, make the first one:<br><code>uv run amts user add YOURNAME --role admin</code></p>
+  <p class="hint">Accounts are made by the person who runs this dashboard. There is no sign-up and no password reset by e-mail: ask them.</p>
+</div>
+<script src="/static/login.js"></script>
+</body>
+</html>

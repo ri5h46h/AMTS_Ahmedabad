@@ -425,3 +425,40 @@ html.phone table.cards td.r { text-align: left; }
   html.phone .tabs button { flex-direction: row; justify-content: center; gap: 6px; padding-top: 0; font-size: 12.5px; }
   html.phone .tabs .ti svg { width: 19px; height: 19px; }
 }
+
+/* ---------- sign-in, account dialog, viewer role ---------- */
+/* what only admins may use is hidden for viewers (the server refuses it as well: hiding is only tidiness) */
+html[data-role="viewer"] .adminonly { display: none !important; }
+
+input[type=password] {
+  width: 100%; padding: 8px 9px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); font: inherit; color: var(--ink);
+}
+input[type=password]:focus { outline: 2px solid var(--focus); outline-offset: -1px; }
+.loginmsg { margin-top: 10px; padding: 7px 10px; border: 1px solid var(--badline); background: var(--badtint); color: var(--bad); border-radius: 5px; font-size: 13px; }
+.loginmsg.good { border-color: var(--oline); background: var(--otint); color: var(--oink); }
+.loginmsg[hidden], .hint[hidden] { display: none; }
+
+body.loginpage { min-height: 100dvh; height: auto; flex-direction: row; align-items: center; justify-content: center; padding: 16px; }
+.logincard { flex: none; width: 100%; max-width: 380px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 22px 22px 18px; box-shadow: 0 8px 28px rgba(0,0,0,.12); }
+.logincard h1 { font-size: 17px; font-weight: 650; margin: 0 0 6px; display: flex; align-items: center; gap: 9px; }
+.logincard h1 .logo { min-width: 22px; height: 22px; padding: 0 5px; border-radius: 6px; background: var(--brand); color: #fff; display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 800; }
+.logincard form { margin-top: 14px; }
+.logincard input { font-size: 16px; }   /* 16 px: a phone browser does not zoom into the field */
+.logincard button.btn.primary { width: 100%; margin-top: 14px; padding: 9px 12px; font-size: 15px; }
+.logincard code { font-size: 12px; background: var(--hover); padding: 1px 5px; border-radius: 4px; word-break: break-all; }
+
+.navlink.acct { cursor: pointer; font: inherit; font-size: 13px; }
+.navlink .rolechip { font-size: 10.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.navlink .rolechip:empty { display: none; }
+#acctdlg { border: 1px solid var(--line); border-radius: 14px; background: var(--card); color: var(--ink); padding: 0; width: min(400px, calc(100vw - 24px)); box-shadow: 0 12px 40px rgba(0,0,0,.35); }
+#acctdlg::backdrop { background: rgba(0,0,0,.45); }
+#acctdlg .acctbox { padding: 16px 18px 16px; max-height: calc(100dvh - 40px); overflow-y: auto; }
+#acctdlg .acctvery { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+#acctdlg .acctname { font-size: 17px; font-weight: 650; margin-bottom: 4px; word-break: break-all; }
+#acctdlg .acctform { margin-top: 12px; border-top: 1px solid var(--line2); padding-top: 10px; }
+#acctdlg .sec { font-weight: 650; font-size: 13px; margin-bottom: 4px; }
+#acctdlg .row { display: flex; gap: 8px; margin-top: 10px; }
+html.phone #acctdlg input { font-size: 16px; }
+html.phone #acctdlg .btn { padding: 8px 14px; font-size: 14px; }
+html.phone body.loginpage { height: auto; min-height: 100dvh; overflow-y: auto; }
+.navlink .acctico { display: inline-flex; align-items: center; }
