@@ -17,6 +17,20 @@ const S = {
 
 const cssv = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
+/* On a phone the bottom sheet hides the lower part of the map. Fitting and centring use only the part that shows
+   (on a wide screen covered() is 0 and these do what map.fitBounds / map.setView do). */
+const covered = () => (typeof Sheet !== "undefined" ? Sheet.covered() : 0);
+function fitTo(points, { pad = 30, maxZoom = 15 } = {}) {
+  map.fitBounds(points, { paddingTopLeft: [pad, pad], paddingBottomRight: [pad, pad + covered()], maxZoom });
+}
+function centerOn(lat, lon, zoom) {
+  const c = covered();
+  if (!c) { map.setView([lat, lon], zoom); return; }
+  const pt = map.project([lat, lon], zoom).add([0, c / 2]);      // the visible map is the upper part: put the spot in the middle of it
+  map.setView(map.unproject(pt, zoom), zoom);
+}
+const sheetHalf = () => { if (typeof Sheet !== "undefined") Sheet.ensureHalf(); };
+
 /* ------------------------------------------------------------------ map */
 const map = L.map("map", { zoomControl: true, preferCanvas: false }).setView([23.03, 72.58], 12);
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" }).addTo(map);
@@ -31,6 +45,22 @@ const layers = {
   pin: L.layerGroup().addTo(map),     // the chosen stop
 };
 let routeStopMarkers = [];
+
+/* phone layout: zoom buttons at the right, the map credit at the top left (the sheet covers the bottom), bubbles shrink to the number when zoomed out */
+const COMPACT_ZOOM = 14;
+const ATTR_PREFIX = map.attributionControl.options.prefix;
+function setCompact() { map.getContainer().classList.toggle("zc", isPhone() && map.getZoom() < COMPACT_ZOOM); }
+function phoneMap() {
+  const ph = isPhone();
+  map.zoomControl.setPosition(ph ? "topright" : "topleft");
+  map.attributionControl.setPosition(ph ? "topleft" : "bottomright");
+  map.attributionControl.setPrefix(ph ? "" : ATTR_PREFIX);
+  setCompact();
+  setTimeout(() => map.invalidateSize(), 60);
+}
+phoneMap();
+map.on("zoomend", setCompact);
+window.addEventListener("amts-layout", () => { phoneMap(); drawRoute(); if (typeof redrawFleet === "function") redrawFleet(); updateLegend(); });
 
 /* ----- markers that glide to their new place instead of jumping ----- */
 const GLIDE_MS = 1500;
@@ -77,11 +107,15 @@ function learnService(regno, svc) {
 function serviceKind(regno, svc) { learnService(regno, svc); return S.svc[prefixOf(regno)] || ""; }
 
 /* blue = AC bus, dark = non-AC bus, violet = a bus that has no trip (assumed or only seen here before) */
+function plateHtml(label) {       // "ABAC-66" -> prefix and number, so a zoomed-out phone map can show only the number
+  const t = String(label), i = t.lastIndexOf("-");
+  return i > 0 ? `<span class="pl"><span class="pfx">${esc(t.slice(0, i + 1))}</span><span class="pn">${esc(t.slice(i + 1))}</span></span>` : esc(t);
+}
 function busIcon(label, { dir = null, kind = "", sel = false, notrip = false, old = false, away = false, heading = null, mark = "" } = {}) {
   const arrow = heading !== null && heading !== undefined && !mark ? `<span class="arr" style="transform:rotate(${Math.round(heading)}deg)">\u25B2</span>` : mark ? `<span class="arr">${mark}</span>` : "";
   const dot = dir !== null ? `<i class="dd dd${dir}"></i>` : "";
   const cls = `busmark ${notrip ? "k-notrip" : kind ? "k-" + kind : "k-unk"}${sel ? " sel" : ""}${old ? " old" : ""}${away ? " away" : ""}`;
-  return L.divIcon({ className: cls, html: `<span class="bm">${dot}${arrow}${esc(label)}</span>`, iconSize: [0, 0] });
+  return L.divIcon({ className: cls, html: `<span class="bm">${dot}${arrow}${plateHtml(label)}</span>`, iconSize: [0, 0] });
 }
 
 function hoverText(regno) {
@@ -90,6 +124,16 @@ function hoverText(regno) {
 }
 
 function dirColor(i) { return cssv(i === 0 ? "--dirA" : "--dirB"); }
+
+/* A click on a stop opens its arrival board (a slow request to AMC). With a finger that is too easy to do by accident,
+   so on a phone the tap first shows the stop's name with a button. */
+function stopTap(stop) {
+  if (!isPhone()) { showStopBoardFor(stop); return; }
+  for (const g of [layers.route, layers.rings]) g.eachLayer((l) => l.closeTooltip && l.closeTooltip());      // the popup already carries the name
+  const box = h("div", {}, h("div", { class: "pn-name" }, stop.name),
+    h("button", { class: "btn sm primary", type: "button", onclick: () => { map.closePopup(); showStopBoardFor(stop); } }, "Arrival board"));
+  L.popup({ closeButton: false, offset: [0, -4], autoPanPaddingBottomRight: [10, 10 + covered()] }).setLatLng([stop.lat, stop.lon]).setContent(box).openOn(map);
+}
 
 function clearRoute() { layers.route.clearLayers(); layers.lines.clearLayers(); busSet.clear(); routeStopMarkers = []; updateLegend(); }
 
@@ -159,9 +203,9 @@ function drawRoute(opts = {}) {
       if (s.lat == null || s.lon == null) return;
       const end = k === 0 || k === d.stops.length - 1;
       const m = L.circleMarker([s.lat, s.lon], {
-        radius: end ? 6 : 3.5, color: color, weight: 2, fillColor: end ? color : cssv("--surface"), fillOpacity: 1,
+        radius: isPhone() ? (end ? 7.5 : 5) : (end ? 6 : 3.5), color: color, weight: 2, fillColor: end ? color : cssv("--surface"), fillOpacity: 1,
       }).addTo(layers.route);
-      m.on("click", () => showStopBoardFor({ name: s.name, lat: s.lat, lon: s.lon }));
+      m.on("click", () => stopTap({ name: s.name, lat: s.lat, lon: s.lon }));
       routeStopMarkers.push({ m, name: `${s.name}${s.km != null ? "  \u00B7 " + s.km + " km" : ""}`, label: i === 0 || end });
     });
   });
@@ -169,7 +213,7 @@ function drawRoute(opts = {}) {
   drawLines();
   drawBuses();
   updateLegend();
-  if (opts.fit && bounds.length) map.fitBounds(bounds, { padding: [30, 30], maxZoom: 15 });
+  if (opts.fit && bounds.length) fitTo(bounds, { pad: 30, maxZoom: 15 });
 }
 
 function drawBuses() {
@@ -204,6 +248,11 @@ function drawBuses() {
 }
 
 function updateLegend() {
+  drawLegend();
+  const lb = $("#legbtn");
+  if (lb) { lb.hidden = $("#legend").hidden; if (lb.hidden) $("main").classList.remove("lg-open"); }
+}
+function drawLegend() {
   const lg = $("#legend");
   const fleetTab = typeof activeTab !== "undefined" && activeTab === "fleet";
   const dot = (c) => `<i style="display:inline-block;width:11px;height:11px;border-radius:50%;background:${c};vertical-align:middle;margin-right:4px"></i>`;
@@ -236,9 +285,9 @@ function loadRings() {
       const rows = await api("/api/stops/in", { params: { south: b.getSouth(), north: b.getNorth(), west: b.getWest(), east: b.getEast() } });
       layers.rings.clearLayers(); S.stopRings.clear();
       for (const s of rows) {
-        const m = L.circleMarker([s.lat, s.lon], { radius: 4, color: cssv("--muted"), weight: 1.5, fillColor: cssv("--surface"), fillOpacity: 1 }).addTo(layers.rings);
+        const m = L.circleMarker([s.lat, s.lon], { radius: isPhone() ? 6.5 : 4, color: cssv("--muted"), weight: 1.5, fillColor: cssv("--surface"), fillOpacity: 1 }).addTo(layers.rings);
         m.bindTooltip(esc(s.name), { direction: "right", offset: [6, 0] });
-        m.on("click", () => showStopBoardFor(s));
+        m.on("click", () => stopTap(s));
       }
     } catch (e) { /* outside the city window or server busy: just no rings */ }
   }, 350);
@@ -265,6 +314,7 @@ autocomplete($("#vsearch"), {
 /* ----- route ----- */
 async function openRoute(base, { fit = true } = {}) {
   S.view = "route"; S.selected = ""; S.bus = null;
+  if (fit) sheetHalf();
   $("#tab-buses").click();
   selSet.clear(); layers.pin.clearLayers(); layers.trail.clearLayers();
   if (!S.route || S.route.base !== base) { S.route = null; clearRoute(); busy(`Asking AMC about route ${base} ...`); }
@@ -326,6 +376,7 @@ function renderRoute() {
     const assumedN = dir.buses.filter((b) => b.assumed).length;
     out.push(h("div", { class: "dirh" }, h("i", { style: { background: dirColor(i) } }), `to ${dir.to || "?"}`,
       h("span", { class: "c" }, `${dir.buses.length} bus${dir.buses.length === 1 ? "" : "es"}${assumedN ? ` (${assumedN} assumed)` : ""} \u00B7 ${dir.stop_count} stops${dir.leg.length_m ? " \u00B7 " + (dir.leg.length_m / 1000).toFixed(1) + " km" : ""}`)));
+    if (assumedN) out.push(h("div", { class: "hint phoneonly" }, "\u2248 assumed: AMC gives this bus no trip. Our code worked out from its GPS points that it is moving along this route. It is a guess, not AMC data."));
     if (!dir.leg.ok) out.push(h("div", { class: "hint" }, `No usable line for this direction${dir.leg.note ? ": " + dir.leg.note : ""}. It is drawn dotted through its stops and buses have no progress figure.`));
     if (!dir.buses.length) out.push(h("div", { class: "msg" }, "No bus listed in this direction."));
     for (const b of dir.buses) {
@@ -340,11 +391,29 @@ function renderRoute() {
   });
   out.push(autoBox(d), missingSection(d));
   bview.replaceChildren(...out);
+  updateSummary();
+}
+
+/* the one line that stays visible when the phone panel is folded down */
+function updateSummary() {
+  if (typeof Sheet === "undefined" || typeof activeTab === "undefined") return;
+  let t = "";
+  if (activeTab === "buses") {
+    if (S.view === "bus" && S.bus) t = `${S.bus.regno} \u00B7 ${S.bus.trip && S.bus.trip.has_trip ? "on a trip" : "no active trip"}`;
+    else if (S.route) {
+      const n = S.route.data.directions.reduce((a, d) => a + d.buses.length, 0);
+      t = `Route ${S.route.data.route} \u00B7 ${n} bus${n === 1 ? "" : "es"}`;
+    } else t = "Choose a route or a bus";
+  } else {
+    t = { fleet: `Fleet today${typeof F !== "undefined" && F.rows ? " \u00B7 " + F.rows.length + (F.rows.length === 1 ? " bus" : " buses") : ""}`, board: "Stop board", history: "History", check: "API check" }[activeTab] || "";
+  }
+  Sheet.summary(t);
 }
 
 function closeRoute() {
   S.route = null; S.selected = ""; S.centered = ""; S.view = "route"; clearRoute(); selSet.clear(); layers.pin.clearLayers();
   bview.replaceChildren(h("p", { class: "hint" }, "Choose a route or a bus number above. A route shows both directions with every stop and where each bus is along the line."));
+  updateSummary();
 }
 
 /* ----- buses without a trip: checked automatically, one at a time (the same idea as the explorer) ----- */
@@ -448,6 +517,7 @@ async function checkAll(route) {
 /* ----- one bus ----- */
 async function openBus(regno, { fromSearch = false, quiet = false } = {}) {
   S.view = "bus"; S.selected = regno;
+  if (!quiet) sheetHalf();
   $("#tab-buses").click();
   if (!quiet) busy(`Asking AMC about ${regno} ...`);
   let bus;
@@ -481,7 +551,7 @@ function drawPin(center) {
     make: () => L.marker([sp.lat, sp.lon], { icon: busIcon(b.regno, o), zIndexOffset: 2000 }).bindTooltip(hoverText(b.regno), { direction: "top", offset: [0, -12] }),
     update: (m) => m.setIcon(busIcon(b.regno, o)),
   }]);
-  if (center) map.setView([sp.lat, sp.lon], Math.max(map.getZoom(), 15));
+  if (center) centerOn(sp.lat, sp.lon, Math.max(map.getZoom(), 15));
 }
 
 function kv(rows) {
@@ -550,6 +620,7 @@ function renderBus() {
   }
   out.push(savedBlock(b.regno, saved));
   bview.replaceChildren(...out);
+  updateSummary();
 }
 
 function savedBlock(regno, s) {
@@ -582,7 +653,7 @@ async function drawTrail(regno, day) {
       const m = L.circleMarker([p.lat, p.lon], { radius: i === t.points.length - 1 ? 5 : 3, color: cssv("--on-sel"), weight: 1, fillColor: cssv("--sel"), fillOpacity: 1 }).addTo(layers.trail);
       m.bindTooltip(`${esc(fmtClock(p.gps_time))} \u00B7 ${esc(p.route || "no trip")}${p.speed_kmh != null ? " \u00B7 " + Math.round(p.speed_kmh) + " km/h" : ""}${p.flag ? " \u00B7 " + esc(p.flag) : ""}`);
     });
-    map.fitBounds(pts, { padding: [40, 40], maxZoom: 16 });
+    fitTo(pts, { pad: 40, maxZoom: 16 });
     toastNote(`${t.total} saved positions of ${regno} on ${day}${t.cut ? " (newest " + t.points.length + " shown)" : ""}`);
   } catch (e) { toastNote(e.message); }
 }

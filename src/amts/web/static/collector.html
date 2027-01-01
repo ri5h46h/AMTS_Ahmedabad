@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#b3202a">
 <link rel="icon" href="data:,">
 <script src="/static/theme-init.js"></script>
 <title>AMTS collector</title>
@@ -11,7 +12,9 @@
 <body>
 <header>
   <h1><span class="logo">AMTS</span>Collector <span class="sub">saves bus positions into data/</span></h1>
-  <div class="hright">
+  <i id="hdot" class="hdot" aria-label="status"></i>
+  <button id="menubtn" class="menubtn" type="button" aria-label="Menu" aria-expanded="false" aria-controls="hmenu"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+  <div class="hright" id="hmenu">
     <div id="pill"><i></i><span class="chip">checking</span></div>
     <a class="navlink" href="/">&larr; Dashboard</a>
     <a class="navlink" href="/docs" target="_blank" rel="noopener">API docs</a>
@@ -53,7 +56,7 @@
     <section id="live" style="display:grid;gap:14px" hidden>
       <div class="card"><h2>This run <span class="r" id="runinfo"></span></h2><div class="tiles" id="tiles"></div></div>
       <div class="card"><h2>Rows not saved <span class="r dim">(these are checks; nothing is wrong when they are small)</span></h2><div id="skips"></div></div>
-      <div class="card"><h2>Routes <span class="r dim" id="routesinfo"></span></h2><div class="scroll"><table class="t" id="routes"></table></div></div>
+      <div class="card"><h2>Routes <span class="r dim" id="routesinfo"></span></h2><div class="scroll"><table class="t cards" id="routes"></table></div></div>
       <div class="card" id="lanecard"><h2>Buses without a trip <span class="r dim" id="laneinfo"></span></h2><div id="lane"></div></div>
     </section>
 
@@ -63,6 +66,7 @@
 </main>
 
 <script src="/static/common.js"></script>
+<script src="/static/phone.js"></script>
 <script src="/static/collector.js"></script>
 </body>
 </html>

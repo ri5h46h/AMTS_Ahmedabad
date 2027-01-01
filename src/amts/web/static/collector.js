@@ -128,15 +128,16 @@ function renderRun(d, run) {
 
   $("#routesinfo").textContent = plural(d.routes.length, "route", "routes");
   const head = h("tr", {}, ...["Route", "Buses", "Asked", "Next", "Every", "Failures", "Last answer", ""].map((x, i) => h("th", { class: i && i < 7 ? "r" : "" }, x)));
+  // data-label: on a phone each row becomes a small card and every value shows its name above it
   $("#routes").replaceChildren(head, ...d.routes.map((r) => h("tr", {},
-    h("td", {}, r.route, r.variants > 1 ? h("span", { class: "dim" }, ` (${r.variants})`) : null),
-    h("td", { class: "r num" }, String(r.buses)),
-    h("td", { class: "r num" }, r.asked_s_ago == null ? "never" : fmtAge(r.asked_s_ago) + " ago"),
-    h("td", { class: "r num" }, r.due ? "due" : fmtAge(r.next_in_s)),
-    h("td", { class: "r num" }, fmtAge(r.interval_s)),
-    h("td", { class: "r num", style: r.failures ? { color: "var(--bad)" } : {}, "data-tip": r.error || "" }, String(r.failures)),
-    h("td", { class: "r num" }, r.last_seconds != null ? `${r.last_seconds} s, ${r.kb} KB` : ""),
-    h("td", {}, h("button", { class: "btn sm", onclick: () => act(() => post("/api/collector/fetch", { route: r.route })) }, "Ask next")))));
+    h("td", { "data-label": "Route" }, r.route, r.variants > 1 ? h("span", { class: "dim" }, ` (${r.variants})`) : null),
+    h("td", { class: "r num", "data-label": "Buses" }, String(r.buses)),
+    h("td", { class: "r num", "data-label": "Asked" }, r.asked_s_ago == null ? "never" : fmtAge(r.asked_s_ago) + " ago"),
+    h("td", { class: "r num", "data-label": "Next" }, r.due ? "due" : fmtAge(r.next_in_s)),
+    h("td", { class: "r num", "data-label": "Every" }, fmtAge(r.interval_s)),
+    h("td", { class: "r num", "data-label": "Failures", style: r.failures ? { color: "var(--bad)" } : {}, "data-tip": r.error || "" }, String(r.failures)),
+    h("td", { class: "r num", "data-label": "Last answer" }, r.last_seconds != null ? `${r.last_seconds} s, ${r.kb} KB` : ""),
+    h("td", { "data-label": "" }, h("button", { class: "btn sm", onclick: () => act(() => post("/api/collector/fetch", { route: r.route })) }, "Ask next")))));
 
   const lane = d.lane;
   const card = $("#lanecard");
@@ -145,12 +146,12 @@ function renderRun(d, run) {
     $("#laneinfo").textContent = `${lane.fleet} buses known, ${lane.listed} listed by a route now, asked ${lane.asked}\u00D7, ${lane.trips_found} found a trip`;
     const states = Object.entries(lane.states).map(([k, v]) => h("span", { class: "chip" }, `${k}: ${v}`));
     $("#lane").replaceChildren(h("div", { class: "chips" }, states),
-      h("div", { class: "scroll" }, h("table", { class: "t" },
+      h("div", { class: "scroll" }, h("table", { class: "t cards" },
         h("tr", {}, h("th", {}, "Bus"), h("th", {}, "Route"), h("th", {}, "State"), h("th", { class: "r" }, "GPS"), h("th", { class: "r" }, "Asked"), h("th", { class: "r" }, "Next"), h("th", {}, "Note"), h("th", {}, "")),
-        lane.buses.map((b) => h("tr", {}, h("td", { class: "mono" }, b.regno), h("td", {}, b.route || ""), h("td", {}, h("span", { class: "state " + String(b.state).replace(/\s+/g, "-") }, b.state)),
-          h("td", { class: "r num" }, b.gps_age_s == null ? "" : fmtAge(b.gps_age_s)), h("td", { class: "r num" }, b.asked_s_ago == null ? "never" : fmtAge(b.asked_s_ago) + " ago"),
-          h("td", { class: "r num" }, b.next_in_s == null ? "" : fmtAge(b.next_in_s)), h("td", { class: "dim" }, b.note || ""),
-          h("td", {}, b.state === "listed" ? "" : h("button", { class: "btn sm", onclick: () => act(() => post("/api/collector/ask-bus", { regno: b.regno })) }, "Ask next")))))));
+        lane.buses.map((b) => h("tr", {}, h("td", { class: "mono", "data-label": "Bus" }, b.regno), h("td", { "data-label": "Route" }, b.route || ""), h("td", { "data-label": "State" }, h("span", { class: "state " + String(b.state).replace(/\s+/g, "-") }, b.state)),
+          h("td", { class: "r num", "data-label": "GPS" }, b.gps_age_s == null ? "" : fmtAge(b.gps_age_s)), h("td", { class: "r num", "data-label": "Asked" }, b.asked_s_ago == null ? "never" : fmtAge(b.asked_s_ago) + " ago"),
+          h("td", { class: "r num", "data-label": "Next" }, b.next_in_s == null ? "" : fmtAge(b.next_in_s)), h("td", { class: "dim", "data-label": "Note" }, b.note || ""),
+          h("td", { "data-label": "" }, b.state === "listed" ? "" : h("button", { class: "btn sm", onclick: () => act(() => post("/api/collector/ask-bus", { regno: b.regno })) }, "Ask next")))))));
   }
 }
 
@@ -160,7 +161,7 @@ function renderFiles(d) {
     x ? h("span", {}, `${x.path}  \u00B7  ${fmtMB(x.mb)}  \u00B7  ${x.modified}  `, h("a", { href: `/api/history/download?kind=${kind}&day=${f.day}` }, "download")) : h("span", { class: "dim" }, "not written yet"));
   const lock = d.lock ? h("div", { class: "frow" }, h("span", {}, "Lock file"), h("span", {}, `held by process ${d.lock.pid}${d.lock.this_server ? " (this server)" : d.lock.alive ? " (another program is running)" : " (that process is gone; it will be replaced)"}`)) : null;
   $("#files2").replaceChildren(h("div", { class: "frow" }, h("span", {}, "Day"), h("span", {}, f.day)), row("Positions", f.positions, "positions"), row("Request log", f.health, "health"),
-    h("div", { class: "frow" }, h("span", {}, "Rows waiting in memory"), h("span", {}, String(f.waiting_rows))), lock);
+    h("div", { class: "frow" }, h("span", {}, "Rows waiting in memory"), h("span", {}, String(f.waiting_rows))), ...(lock ? [lock] : []));
 }
 
 function renderEvents(d) {

@@ -3,6 +3,8 @@
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+/* true when the page uses the phone layout (theme-init.js sets the class on <html> before the first paint) */
+const isPhone = () => document.documentElement.classList.contains("phone");
 
 /* h("div", {class: "x", onclick: fn, "data-tip": "..."}, "text", childNode, ...) */
 function h(tag, attrs = {}, ...kids) {
@@ -127,6 +129,28 @@ function mountTooltips() {
   const tip = h("div", { id: "tip" });
   document.body.appendChild(tip);
   let cur = null;
+  if (matchMedia("(hover: none)").matches) {
+    /* a touch screen has no hover: tapping a note (a chip, a label) shows its text under it for a few seconds.
+       Things that do something when tapped (buttons, links, list rows) keep doing that and show no note. */
+    let hideT = 0;
+    const hideTip = () => { tip.style.display = "none"; cur = null; };
+    document.addEventListener("click", (e) => {
+      clearTimeout(hideT);
+      const t = e.target.closest ? e.target.closest("[data-tip]") : null;
+      const acts = e.target.closest ? e.target.closest("button, a, input, select, label, .brow, tr.click, .ac-item, .sw") : null;
+      if (!t || acts || !t.dataset.tip) { hideTip(); return; }
+      if (cur === t) { hideTip(); return; }
+      cur = t;
+      tip.textContent = t.dataset.tip;
+      tip.style.display = "block";
+      const r = t.getBoundingClientRect(), w = tip.offsetWidth, hgt = tip.offsetHeight;
+      const x = Math.min(Math.max(8, r.left), innerWidth - w - 8);
+      const y = r.bottom + 8 + hgt > innerHeight - 8 ? Math.max(8, r.top - hgt - 8) : r.bottom + 8;
+      tip.style.left = x + "px"; tip.style.top = y + "px";
+      hideT = setTimeout(hideTip, 6000);
+    });
+    return;
+  }
   const place = (e) => {
     const pad = 14;
     let x = e.clientX + pad, y = e.clientY + pad;
@@ -242,10 +266,20 @@ async function refreshPill() {
     pill.replaceChildren(h("i"), ...pillText(st));
     const dot = $("#recdot");
     if (dot) dot.hidden = st.collector.state !== "recording";
+    setHeaderDot(pill.className, st.collector.state === "recording", "Collector " + (st.collector.state || "off"));
     return st;
   } catch (e) {
     pill.className = "warm";
     pill.replaceChildren(h("i"), h("span", { class: "chip bad" }, e.message));
+    setHeaderDot("warm", false, e.message);
     return null;
   }
+}
+
+/* the small status dot in the header of the phone layout (the full pill lives in the menu) */
+function setHeaderDot(cls, recording, label) {
+  const d = $("#hdot");
+  if (!d) return;
+  d.className = "hdot " + (recording ? "rec " : "") + cls;
+  d.setAttribute("aria-label", label);
 }

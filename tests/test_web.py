@@ -353,6 +353,9 @@ def test_collector_is_off_at_start_and_needs_routes_to_turn_on(web):
 
 
 def test_collector_saves_a_route_then_stops_and_the_files_are_there(web, backend, server):
+    # the collector names its files by the real day, so the page must look for them by the real day too (not the
+    # fixed day of the test clock), or this test would only pass on one date of the year
+    backend.clock = time.time
     s = web.post("/api/collector/start", json={"routes": ["71/1sh"], "gap_s": 2, "idle": False}).json()
     assert s["on"] and s["settings"]["routes"] == ["71/1sh"] and s["settings"]["every_s"] == 60
     assert wait_for(lambda: web.get("/api/collector").json()["run"]["totals"]["ok"] >= 1)
@@ -428,6 +431,39 @@ def test_every_file_the_pages_load_from_this_server_is_served(web):
             assert got.status_code == 200 and len(got.content) > 50, a
     # like the Delhi dashboard, the map library comes from the unpkg CDN (it needs internet, as the map tiles do)
     assert "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" in web.get("/").text
+
+
+def test_both_pages_have_the_parts_of_the_phone_layout(web):
+    """One code base for desktop and phone: the phone parts are in the same pages and are hidden by the CSS on a wide screen."""
+    import re
+
+    for url in ("/", "/collector"):
+        html = web.get(url).text
+        assert re.search(r'<meta name="viewport" content="[^"]*width=device-width[^"]*viewport-fit=cover', html), url
+        assert 'id="menubtn"' in html and 'id="hdot"' in html and 'id="hmenu"' in html, url
+        assert html.count('src="/static/phone.js"') == 1, url
+        assert html.index("/static/common.js") < html.index("/static/phone.js"), (
+            url
+        )  # phone.js uses the helpers of common.js
+    main = web.get("/").text
+    assert 'id="grab"' in main and 'id="gsum"' in main and 'id="legbtn"' in main
+    for tab in (
+        "buses",
+        "fleet",
+        "board",
+        "history",
+        "check",
+    ):  # every tab has an icon and a short name for the bottom bar
+        m = re.search(rf'<button id="tab-{tab}"[^>]*>(.*?)</button>', main, re.S)
+        assert m and 'class="ti"' in m.group(1) and 'class="lg"' in m.group(1) and 'class="sh"' in m.group(1), tab
+    # the script that chooses the layout runs before the first paint, and the CSS hides the phone parts on a wide screen
+    assert main.index("/static/theme-init.js") < main.index("/static/theme.css")
+    init = web.get("/static/theme-init.js").text
+    assert "amts-layout" in init and 'classList.toggle("phone"' in init
+    css = web.get("/static/theme.css").text
+    assert "html.phone" in css and ".grab, .legbtn" in css and "env(safe-area-inset-bottom)" in css
+    # the phone table cards read their headings from data-label, so the collector script must set them
+    assert "data-label" in web.get("/static/collector.js").text and 'class="t cards"' in web.get("/collector").text
 
 
 def test_the_pages_start_with_the_collector_off_and_name_the_amts_red(web):

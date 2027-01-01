@@ -11,6 +11,8 @@ function showTab(name) {
   for (const k of ["lines", "route", "buses", "sel", "pin"]) { if (fleetMode) map.removeLayer(layers[k]); else if (!map.hasLayer(layers[k])) layers[k].addTo(map); }
   if (!fleetMode) fleetSet.clear();
   updateLegend();
+  sheetHalf();
+  updateSummary();
   if (name === "fleet") { F.fit = true; loadFleet(); }
   if (name === "history") loadHistoryDays();
   if (name === "check") loadChecks();
@@ -25,19 +27,19 @@ const fleetSet = new MarkerSet(layers.fleet);
 function redrawFleet() {
   if (activeTab !== "fleet" || !F.onMap) { fleetSet.clear(); return; }
   const pts = F.rows.filter((b) => b.lat != null && b.lon != null).map((b) => [b.lat, b.lon]);
-  if (F.fit && pts.length) { map.fitBounds(pts, { padding: [40, 40], maxZoom: 14 }); F.fit = false; }
+  if (F.fit && pts.length) { fitTo(pts, { pad: 40, maxZoom: 14 }); F.fit = false; }
   // blue = AC on a trip, dark = non-AC on a trip, violet = no trip; faded = GPS older than 10 min
   const style = (b) => {
     const kind = b.has_trip ? serviceKind(b.regno, b.service) || "unk" : "notrip";
     const fill = { ac: "--ac", non: "--nonac", unk: "--unk", notrip: "--notrip" }[kind];
     const old = b.age_s >= 600;
-    return { radius: 6, weight: 1.5, color: cssv("--casing"), fillColor: cssv(fill), fillOpacity: old ? 0.35 : 0.95, opacity: old ? 0.5 : 1, kind, old };
+    return { radius: isPhone() ? 8 : 6, weight: 1.5, color: cssv("--casing"), fillColor: cssv(fill), fillOpacity: old ? 0.35 : 0.95, opacity: old ? 0.5 : 1, kind, old };
   };
   fleetSet.sync(F.rows.filter((b) => b.lat != null && b.lon != null).map((b) => {
     const st = style(b);
     S.info.set(b.regno, { born: Date.now() - b.age_s * 1000, note: `${b.route || b.last_route || "no route"}${b.has_trip ? "" : " (no trip)"}` });
     return {
-      id: b.regno, lat: b.lat, lon: b.lon, sig: `${st.kind}|${st.old}|${document.documentElement.getAttribute("data-theme")}`,
+      id: b.regno, lat: b.lat, lon: b.lon, sig: `${st.kind}|${st.old}|${isPhone()}|${document.documentElement.getAttribute("data-theme")}`,
       make: () => L.circleMarker([b.lat, b.lon], st).on("click", () => openBus(b.regno)).bindTooltip(hoverText(b.regno), { direction: "top", offset: [0, -6] }),
       update: (m) => m.setStyle(style(b)),
     };
@@ -49,7 +51,7 @@ async function loadFleet() {
   try {
     const d = await api("/api/fleet", { params: { max_age_s: F.age || "", q: F.q } });
     F.rows = d.buses; F.feed = d.feed; F.total = d.total_in_file;
-    renderFleet(); redrawFleet();
+    renderFleet(); redrawFleet(); updateSummary();
   } catch (e) { fview.replaceChildren(h("div", { class: "badbox" }, "Problem: ", e.message)); }
 }
 
@@ -98,7 +100,7 @@ function showStopBoardFor(stop) {
   if (stop.lat != null && stop.lon != null) {
     layers.pin.clearLayers();
     L.circleMarker([stop.lat, stop.lon], { radius: 9, color: cssv("--brand"), weight: 3, fillColor: cssv("--sel"), fillOpacity: 0.9 }).addTo(layers.pin).bindTooltip(esc(stop.name));
-    map.setView([stop.lat, stop.lon], Math.max(map.getZoom(), 16));
+    centerOn(stop.lat, stop.lon, Math.max(map.getZoom(), 16));
   }
   $("#bstop").value = stop.name;
   if (stop.station_id) loadBoard(stop);
