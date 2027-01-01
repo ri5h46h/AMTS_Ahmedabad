@@ -33,7 +33,12 @@ const sheetHalf = () => { if (typeof Sheet !== "undefined") Sheet.ensureHalf(); 
 
 /* ------------------------------------------------------------------ map */
 const map = L.map("map", { zoomControl: true, preferCanvas: false }).setView([23.03, 72.58], 12);
-L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" }).addTo(map);
+// OpenStreetMap refuses tile requests that carry no Referer (its usage policy). The pages are sent with
+// "Referrer-Policy: same-origin", which hides it from other sites, so the tile images ask for the browser's
+// normal policy: only the site's address (not the page or the query) goes to OSM.
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19, attribution: "&copy; OpenStreetMap contributors", referrerPolicy: "strict-origin-when-cross-origin",
+}).addTo(map);
 const layers = {
   rings: L.layerGroup().addTo(map),   // every stop, only when zoomed in
   lines: L.layerGroup().addTo(map),   // the two route lines

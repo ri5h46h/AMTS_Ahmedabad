@@ -4,6 +4,7 @@
 import json
 import time
 from datetime import datetime
+from pathlib import Path
 
 import httpx
 import pytest
@@ -651,3 +652,11 @@ def test_a_bus_on_a_short_trip_variant_joins_the_direction_of_the_same_letter(we
     web.get("/api/bus", params={"regno": "ABAC-66", "vehicle_id": 1605})
     r = web.get("/api/route", params={"route": "71/1sh", "max_age_s": 300}).json()
     assert not any(b["regno"] == "ABAC-66" for d in r["directions"] for b in d["buses"])
+
+
+def test_map_tiles_are_asked_with_a_referrer_so_openstreetmap_accepts_them():
+    # The site sends "Referrer-Policy: same-origin" (guard.py). OSM answers 403 to tiles without a Referer, so the
+    # tile layer must set its own policy on the images (Leaflet 1.9 option referrerPolicy).
+    js = (Path(__file__).resolve().parents[1] / "src/amts/web/static/dashboard.js").read_text()
+    layer = js[js.index("L.tileLayer(") : js.index(".addTo(map)", js.index("L.tileLayer("))]
+    assert "tile.openstreetmap.org" in layer and 'referrerPolicy: "strict-origin-when-cross-origin"' in layer
